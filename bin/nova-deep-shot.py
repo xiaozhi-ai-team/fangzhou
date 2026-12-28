@@ -80,20 +80,25 @@ LEGACY_COMPONENT = ("com.teslacoilsw.launcher/"
 # 2026-12-28 artifact日志坐实: pkg-class rc=0真拉起(落壁纸选择进程),
 # component rc=0但节点空(白屏,session未死), legacy/am rc=1无动作,
 # action-prefs rc=1后no running session(simulator真死,放最后)。
+# 2026-12-28 字节码坐实(simulator-core Intents.fromJson javap):
+# 只认 action/data/type/package/component/categories/flags/extras,
+# 不认 class 字段! pkg-class 实际只剩 package-only intent, extras
+# 虽透传(putExtras 纯字符串 putExtra, typed 形式 {type,value} 亦可)
+# 但无 component 被 Navigator 解析去壁纸页。destination=Desktop 本身
+# 合法(SettingsActivity getStringExtra("destination") 路由表实证)。
+# 故首试 component+extras, 次试 typed extras, 再 legacy component。
 DIRECT_TRIES = [
-    ("pkg-class", {"cmd": "startActivity", "intent": {
-        "package": "com.teslacoilsw.launcher",
-        "class": "com.teslacoilsw.launcher.preferences.SettingsActivity",
-        "extras": {"destination": "Desktop"},
-        "flags": ["FLAG_ACTIVITY_NEW_TASK"]}}),
-    ("component-newtask", {"cmd": "startActivity", "intent": {
+    ("component-extras", {"cmd": "startActivity", "intent": {
         "component": SETTINGS_COMPONENT,
         "extras": {"destination": "Desktop"},
         "flags": ["FLAG_ACTIVITY_NEW_TASK",
                   "FLAG_ACTIVITY_CLEAR_TOP"]}}),
-    ("legacy-pkg-class", {"cmd": "startActivity", "intent": {
-        "package": "com.teslacoilsw.launcher",
-        "class": "com.teslacoilsw.launcher.preferences.SettingsActivityLegacy",
+    ("component-typed-extras", {"cmd": "startActivity", "intent": {
+        "component": SETTINGS_COMPONENT,
+        "extras": {"destination": {"type": "string", "value": "Desktop"}},
+        "flags": ["FLAG_ACTIVITY_NEW_TASK"]}}),
+    ("legacy-component", {"cmd": "startActivity", "intent": {
+        "component": LEGACY_COMPONENT,
         "flags": ["FLAG_ACTIVITY_NEW_TASK"]}}),
     ("component", {"cmd": "startActivity",
                    "intent": {"component": SETTINGS_COMPONENT}}),
@@ -101,6 +106,8 @@ DIRECT_TRIES = [
         "action": "android.intent.action.APPLICATION_PREFERENCES",
         "package": "com.teslacoilsw.launcher"}}),
 ]
+# 壁纸页判定词: destination 未生效落壁纸选择器时出现, 设置判定须排除
+WALLPAPER_MARKS = ("设置壁纸", "壁纸选择", "选择壁纸", "主题与壁纸")
 # 长按桌面菜单判定词: 菜单项出现任一即菜单已出(设置项另点)
 MENU_MARKS = ("壁纸", "小部件", "主屏幕设置", "桌面设置", "Nova 设置", "设置")
 MENU_SETTINGS = ("Nova 设置", "主屏幕设置", "桌面设置", "设置")
@@ -338,9 +345,14 @@ def check_settings(session, label, waits=5):
         ns = nodes(session)
         ts = texts(ns)
         hits = [m for m in SETTINGS_MARKS if any(m in t for t in ts)]
-        print(f"深点{label}第{wait}查 节点文字: {ts[:20]} 命中: {hits}",
-              flush=True)
-        if len(hits) >= 3:
+        wallpaper = [m for m in WALLPAPER_MARKS if any(m in t for t in ts)]
+        wizard = [m for m in WIZARD_MARKS if any(m in t for t in ts)]
+        print(f"深点{label}第{wait}查 节点文字: {ts[:20]} 命中: {hits} "
+              f"壁纸命中: {wallpaper}", flush=True)
+        # destination=Desktop 落桌面设置子页, 分类词凑不满3个;
+        # 命中>=1且非壁纸页非向导即算到设置(子页也是设置页)
+        if len(hits) >= 3 or (hits and not wallpaper and not wizard
+                               and len(ts) >= 5):
             return True
         if not ns:
             # 空节点≠session死亡(component白屏教训): 只有明确
