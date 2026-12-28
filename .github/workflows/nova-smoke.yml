@@ -115,13 +115,53 @@ jobs:
           echo "smoke 退出码: $rc"
           echo "总耗时 $(( $(date +%s) - start )) 秒"
           echo "FATAL 计数: $(grep -c 'FATAL' "logs/${{ matrix.apk }}-smoke.log" || true)"
-          if [ -f "artifacts/${{ matrix.apk }}.png" ]; then
-            echo "截图字节: $(stat -c%s "artifacts/${{ matrix.apk }}.png")"
+          shot="artifacts/${{ matrix.apk }}.png"
+          log="logs/${{ matrix.apk }}-smoke.log"
+          if [ -f "$shot" ]; then
+            shot_bytes=$(stat -c%s "$shot")
+            echo "截图字节: $shot_bytes"
           else
+            shot_bytes=0
             echo "截图缺失"
           fi
+          # 硬判据（slim3 白屏误判 Success 教训）：任一命中判失败，
+          # 不许再靠 smoke 退出码 0 蒙混过关。
+          fail=0
+          echo "== 验收硬判据 =="
+          if [ "$shot_bytes" -le 10240 ]; then
+            echo "判据1 命中: 截图字节 $shot_bytes <= 10240（疑似白屏/黑屏）"
+            fail=1
+          else
+            echo "判据1 通过: 截图字节 $shot_bytes > 10240"
+          fi
+          if grep -Eq '"nodes"[[:space:]]*:' "$log"; then
+            if grep -Eq '"nodes"[[:space:]]*:[[:space:]]*\[[[:space:]]*\{' "$log"; then
+              echo "判据2 通过: hierarchy 节点非空"
+            elif grep -Eq '"nodes"[[:space:]]*:[[:space:]]*\[[[:space:]]*\]' "$log"; then
+              echo "判据2 命中: hierarchy 节点为空（nodes:[]，界面未渲染）"
+              fail=1
+            else
+              echo "判据2 警告: 有 nodes 标记但格式未识别，不误判"
+            fi
+          else
+            echo "判据2 警告: 日志无 hierarchy 节点标记，不误判"
+          fi
+          for kw in UninitializedPropertyAccessException NullPointerException "timed out waiting for simulator ready" FATAL; do
+            n=$(grep -c "$kw" "$log" || true)
+            if [ "$n" -gt 0 ]; then
+              echo "判据3 命中: 日志含 $kw 共 $n 处"
+              fail=1
+            else
+              echo "判据3 通过: 日志无 $kw"
+            fi
+          done
           ls -la artifacts/ logs/ || true
           free -m
+          if [ "$fail" -ne 0 ]; then
+            echo "验收结论: 失败（硬判据命中，smoke 退出码 $rc）"
+            exit 1
+          fi
+          echo "验收结论: 硬判据全过（smoke 退出码 $rc）"
           exit $rc
       - name: 上传截图与日志（失败也上传）
         if: always()
