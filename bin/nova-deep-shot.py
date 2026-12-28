@@ -28,15 +28,61 @@ def cmd(session, *rest):
     print(f"$ cmd {' '.join(rest)} -> rc={p.returncode} {out[:300]}", flush=True)
     return out
 
+def _collect(obj, acc):
+    # hierarchy 实况: {"ok":true,"result":{"nodes":[{cls,text,bounds,flags}]}}
+    # 节点在 result 下嵌套, 也兼容顶层 nodes / children 树 / 裸数组
+    if isinstance(obj, dict):
+        if any(k in obj for k in ("cls", "class", "className")) or \
+           ("bounds" in obj and any(k in obj for k in
+                ("text", "contentDescription", "desc", "label", "flags"))):
+            acc.append(obj)
+        for v in obj.values():
+            _collect(v, acc)
+    elif isinstance(obj, list):
+        for v in obj:
+            _collect(v, acc)
+
 def nodes(session):
     out = cmd(session, "hierarchy", "--flat")
-    try:
-        start = out.index("{")
-        data = json.loads(out[start:out.rindex("}") + 1])
-        return data.get("nodes", [])
-    except Exception as e:
-        print(f"hierarchy 解析失败: {e}", flush=True)
-        return []
+    acc, dec, i = [], json.JSONDecoder(), 0
+    while i < len(out):
+        j = out.find("{", i)
+        if j < 0:
+            break
+        try:
+            data, end = dec.raw_decode(out[j:])
+            _collect(data, acc)
+            i = j + end
+        except Exception:
+            i = j + 1
+    if not acc:
+        print(f"hierarchy 解析无节点, 原始前500: {out[:500]}", flush=True)
+    # 去重(同一节点可能被嵌套引用重复收集)
+    seen, uniq = set(), []
+    for n in acc:
+        key = json.dumps(n, sort_keys=True, ensure_ascii=False, default=str)
+        if key not in seen:
+            seen.add(key); uniq.append(n)
+    return uniq
+
+def norm_bounds(n):
+    b = n.get("bounds") or n.get("rect") or n.get("frame")
+    if isinstance(b, (list, tuple)) and len(b) == 4:
+        return [int(x) for x in b]
+    if isinstance(b, dict):
+        try:
+            return [int(b["left"]), int(b["top"]), int(b["right"]), int(b["bottom"])]
+        except Exception:
+            try:
+                return [int(b["x"]), int(b["y"]),
+                        int(b["x"]) + int(b["width"]), int(b["y"]) + int(b["height"])]
+            except Exception:
+                return None
+    if isinstance(b, str):
+        nums = [int(x) for x in __import__("re").findall(r"-?\d+", b)]
+        if len(nums) >= 4:
+            return nums[:4]
+    return None
 
 def texts(ns):
     out=[]
@@ -61,8 +107,9 @@ def tap_text(session, ns, label):
     if '"ok":true' in out or '"ok": true' in out:
         return True
     for n in ns:
-        if label in str(n.get("text") or "") and n.get("bounds"):
-            x1, y1, x2, y2 = n["bounds"]
+        b = norm_bounds(n)
+        if label in str(n.get("text") or "") and b:
+            x1, y1, x2, y2 = b
             out = cmd(session, "tap", "--x", str((x1 + x2) // 2),
                       "--y", str((y1 + y2) // 2))
             return '"ok":true' in out or '"ok": true' in out
@@ -97,7 +144,7 @@ def main():
                 acted = tap_text(args.session, ns, label)
         if not acted and any(any(m in t for t in ts) for m in WIZARD_MARKS):
             # 引导页按钮无文字节点时点右下角按钮区（按节点最大 bounds 推屏幕尺寸）
-            bs=[n["bounds"] for n in ns if n.get("bounds") and len(n["bounds"])==4]
+            bs=[b for b in (norm_bounds(n) for n in ns) if b]
             if bs:
                 w=max(b[2] for b in bs); h=max(b[3] for b in bs)
                 out=cmd(args.session,"tap","--x",str(int(w*0.85)),"--y",str(int(h*0.93)))
