@@ -171,6 +171,14 @@ jobs:
           fi
           echo "验收结论: 硬判据全过（smoke 退出码 $rc）"
           exit $rc
+      - name: 全量日志输出（异常首行不许丢，slim4 #13 教训）
+        if: always()
+        run: |
+          log="logs/${{ matrix.apk }}-smoke.log"
+          echo "== 异常块摘录（Exception/Error/FATAL 前后文） =="
+          grep -n -B2 -A25 -E "Exception|FATAL|Caused by" "$log" || echo "无异常关键词"
+          echo "== smoke 日志全文 =="
+          cat "$log"
       - name: 上传截图与日志（失败也上传）
         if: always()
         uses: actions/upload-artifact@v4
