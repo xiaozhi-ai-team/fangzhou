@@ -23,6 +23,17 @@ op=list/get/set/remove/clear, 字段 name/key/value/type/store）,
 did_quickstart 回读坐实但向导仍前台——运行中进程已把门控读进内存,
 改偏好不重启不生效。重启后先回读核数据保留: 保留则新进程启动读
 true 跳过向导; 丢了补写再重启一次封顶, 还丢只警告照直拉。
+nova 文件 did_quickstart=true 重启保留仍 FirstRun 教训（2026-12-28）:
+simulator start 不是写死 FirstRun——host jar 用 getLaunchIntentForPackage
+取 MAIN+LAUNCHER, Nova 包里是 NovaShortcutHandler（NovaLauncher 是
+MAIN+HOME, FirstRunActivityCompose 无 intent-filter）, Handler 转发
+MAIN+HOME 到 NovaLauncher; 门控在 NovaLauncher.onCreate:
+!did_quickstart(nova 文件) && !x00/c0.c() 才拉 FirstRun 并 finish,
+x00/c0.c()=z50/m3.d(配置字符串)!=null, 离线为 null, 实际只看
+did_quickstart。true 保留仍向导说明 prefs 写入面与 app 读取面可能
+不一致, 或重启 start 又走 Handler 旧任务。改法: 写偏好重启后先
+直拉 NovaLauncher 桌面组件（绕 Handler 入口）, 查 hierarchy 非向导
+再直拉设置; 桌面仍向导也照直拉设置并日志坐实。
 直拉没到设置页才回退旧点法（点过引导进桌面开设置）。
 只警告不失败：深点没走到设置页也 exit 0，首帧硬判据不被深点拖翻；
 走到没走到看日志「深点结果」一行与截图文件。
@@ -39,6 +50,20 @@ ADVANCE = ("跳过设置向导", "跳过", "下一步", "完成", "开始使用"
 WIZARD_MARKS = ("欢迎来到", "Nova启动器", "Nova 启动器", "搜索栏位置", "应用抽屉风格",
                 "图标样式", "主题", "设置向导", "Welcome")
 HOME_MARKS = ("Nova 设置",)
+HOME_COMPONENT = ("com.teslacoilsw.launcher/"
+                  "com.teslacoilsw.launcher.NovaLauncher")
+# 直拉桌面形式轮换: 先 am 组件, 再 startActivity 组件, 再 MAIN+HOME 显式组件
+HOME_TRIES = [
+    ("am-home", {"cmd": "am", "args": ["start", "-n", HOME_COMPONENT]}),
+    ("component-home", {"cmd": "startActivity",
+                        "intent": {"component": HOME_COMPONENT}}),
+    ("main-home", {"cmd": "startActivity", "intent": {
+        "action": "android.intent.action.MAIN",
+        "categories": ["android.intent.category.HOME",
+                       "android.intent.category.DEFAULT"],
+        "component": HOME_COMPONENT,
+        "flags": ["FLAG_ACTIVITY_NEW_TASK"]}}),
+]
 SETTINGS_COMPONENT = ("com.teslacoilsw.launcher/"
                       "com.teslacoilsw.launcher.preferences.SettingsActivity")
 LEGACY_COMPONENT = ("com.teslacoilsw.launcher/"
@@ -256,6 +281,33 @@ def restart_with_pref(session, apk):
     print("深点重启两轮偏好仍未保留, 照直拉", flush=True)
     return False
 
+def direct_home(session, apk):
+    # 写偏好重启后先直拉 NovaLauncher 桌面(绕 simulator start 的
+    # ShortcutHandler 入口), hierarchy 非向导即桌面已立, 再直拉设置。
+    # 桌面仍向导只警告, 不拦设置直拉(设置可能独立于门控)。
+    for name, payload_obj in HOME_TRIES:
+        if not ensure_session(session, apk):
+            print(f"深点直拉桌面[{name}] session 拉不活, 跳过", flush=True)
+            continue
+        write_wizard_done(session)
+        print(f"深点直拉桌面[{name}] "
+              f"{json.dumps(payload_obj, ensure_ascii=False)}", flush=True)
+        cmd(session, json.dumps(payload_obj))
+        for wait in range(3):
+            time.sleep(3)
+            ts = texts(nodes(session))
+            wizard = [m for m in WIZARD_MARKS if any(m in t for t in ts)]
+            print(f"深点直拉桌面[{name}]第{wait}查 节点文字: {ts[:20]} "
+                  f"向导命中: {wizard}", flush=True)
+            if ts and not wizard:
+                print("深点桌面已立(非向导), 转直拉设置", flush=True)
+                return True
+            if not ts:
+                print(f"深点直拉桌面[{name}] 无节点, 换下一种", flush=True)
+                break
+    print("深点桌面未立(仍向导或无节点), 照直拉设置", flush=True)
+    return False
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--session", required=True)
@@ -272,6 +324,9 @@ def main():
     if ensure_session(args.session, args.apk):
         write_wizard_done(args.session)
         restart_with_pref(args.session, args.apk)
+    # 先直拉 NovaLauncher 桌面立住, 再直拉设置(绕 Handler 入口教训)
+    if ensure_session(args.session, args.apk):
+        direct_home(args.session, args.apk)
     # 主路: 直拉形式轮换, 每试一种探活 session, 死了重拉再试下一种
     # session 若被直拉杀掉重拉, 数据是否保留未知, 每试前补写一次偏好
     for name, payload_obj in DIRECT_TRIES:
