@@ -50,7 +50,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SETTINGS_MARKS = ("桌面", "应用抽屉", "文件夹", "界面与外观", "手势与输入",
-                  "通知角标", "备份与还原", "Nova 设置", "设置")
+                  "通知角标", "备份与还原", "Nova 设置")
 # 跳过向导优先: 直达桌面, 比一步步走引导少踩 Compose 点击不推进的坑
 ADVANCE = ("跳过设置向导", "跳过", "下一步", "完成", "开始使用", "开始", "知道了",
            "允许", "确定", "Skip", "Next", "Done", "Get started", "Finish", "Continue")
@@ -84,9 +84,11 @@ DIRECT_TRIES = [
     ("pkg-class", {"cmd": "startActivity", "intent": {
         "package": "com.teslacoilsw.launcher",
         "class": "com.teslacoilsw.launcher.preferences.SettingsActivity",
+        "extras": {"destination": "Desktop"},
         "flags": ["FLAG_ACTIVITY_NEW_TASK"]}}),
     ("component-newtask", {"cmd": "startActivity", "intent": {
         "component": SETTINGS_COMPONENT,
+        "extras": {"destination": "Desktop"},
         "flags": ["FLAG_ACTIVITY_NEW_TASK",
                   "FLAG_ACTIVITY_CLEAR_TOP"]}}),
     ("legacy-pkg-class", {"cmd": "startActivity", "intent": {
