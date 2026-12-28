@@ -77,19 +77,27 @@ LEGACY_COMPONENT = ("com.teslacoilsw.launcher/"
                     "com.teslacoilsw.launcher.preferences.SettingsActivityLegacy")
 # 直拉形式轮换(2026-12-28 startActivity component形式 rc=1 后 session 死亡教训):
 # 每试一种先探活, 死了 ensure_session 重拉再试下一种, 不连环杀。
+# 2026-12-28 artifact日志坐实: pkg-class rc=0真拉起(落壁纸选择进程),
+# component rc=0但节点空(白屏,session未死), legacy/am rc=1无动作,
+# action-prefs rc=1后no running session(simulator真死,放最后)。
 DIRECT_TRIES = [
-    ("component", {"cmd": "startActivity",
-                   "intent": {"component": SETTINGS_COMPONENT}}),
-    ("am-start", {"cmd": "am", "args": ["start", "-n", SETTINGS_COMPONENT]}),
-    ("action-prefs", {"cmd": "startActivity", "intent": {
-        "action": "android.intent.action.APPLICATION_PREFERENCES",
-        "package": "com.teslacoilsw.launcher"}}),
-    ("legacy", {"cmd": "startActivity",
-                "intent": {"component": LEGACY_COMPONENT}}),
     ("pkg-class", {"cmd": "startActivity", "intent": {
         "package": "com.teslacoilsw.launcher",
         "class": "com.teslacoilsw.launcher.preferences.SettingsActivity",
         "flags": ["FLAG_ACTIVITY_NEW_TASK"]}}),
+    ("component-newtask", {"cmd": "startActivity", "intent": {
+        "component": SETTINGS_COMPONENT,
+        "flags": ["FLAG_ACTIVITY_NEW_TASK",
+                  "FLAG_ACTIVITY_CLEAR_TOP"]}}),
+    ("legacy-pkg-class", {"cmd": "startActivity", "intent": {
+        "package": "com.teslacoilsw.launcher",
+        "class": "com.teslacoilsw.launcher.preferences.SettingsActivityLegacy",
+        "flags": ["FLAG_ACTIVITY_NEW_TASK"]}}),
+    ("component", {"cmd": "startActivity",
+                   "intent": {"component": SETTINGS_COMPONENT}}),
+    ("action-prefs", {"cmd": "startActivity", "intent": {
+        "action": "android.intent.action.APPLICATION_PREFERENCES",
+        "package": "com.teslacoilsw.launcher"}}),
 ]
 # 长按桌面菜单判定词: 菜单项出现任一即菜单已出(设置项另点)
 MENU_MARKS = ("壁纸", "小部件", "主屏幕设置", "桌面设置", "Nova 设置", "设置")
@@ -118,8 +126,11 @@ def _collect(obj, acc):
         for v in obj:
             _collect(v, acc)
 
+LAST_RAW = ""
 def nodes(session):
+    global LAST_RAW
     out = cmd(session, "hierarchy", "--flat")
+    LAST_RAW = out
     acc, dec, i = [], json.JSONDecoder(), 0
     while i < len(out):
         j = out.find("{", i)
@@ -318,7 +329,7 @@ def direct_home(session, apk):
     print("深点桌面未立(仍向导或无节点), 照直拉设置", flush=True)
     return False
 
-def check_settings(session, label, waits=3):
+def check_settings(session, label, waits=5):
     # 轮询 hierarchy 判设置页: 多个分类同时出现才算到; 无节点=session疑似死亡
     for wait in range(waits):
         time.sleep(3)
@@ -330,8 +341,13 @@ def check_settings(session, label, waits=3):
         if len(hits) >= 3:
             return True
         if not ns:
-            print(f"深点{label} 无节点, session 疑似死亡", flush=True)
-            return False
+            # 空节点≠session死亡(component白屏教训): 只有明确
+            # no running session才判死, 空节点等下一查渲染
+            if "no running session" in LAST_RAW:
+                print(f"深点{label} session真死亡", flush=True)
+                return False
+            print(f"深点{label} 空节点等渲染(非死亡)", flush=True)
+            continue
     return False
 
 def try_direct(session, name, payload_obj):
