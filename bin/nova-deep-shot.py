@@ -86,25 +86,34 @@ LEGACY_COMPONENT = ("com.teslacoilsw.launcher/"
 # 虽透传(putExtras 纯字符串 putExtra, typed 形式 {type,value} 亦可)
 # 但无 component 被 Navigator 解析去壁纸页。destination=Desktop 本身
 # 合法(SettingsActivity getStringExtra("destination") 路由表实证)。
-# 故首试 component+extras, 次试 typed extras, 再 legacy component。
+# 2026-12-28 后续实测: component 直拉杀 session, pkg-class(package-only)
+# 不杀但落壁纸页。故改无 component: 首试 package+APPLICATION_PREFERENCES
+# action+extras destination=Desktop(SettingsActivity 清单带该入口,
+# 按 destination 路由), 备选 package+MAIN+extras; component 形式
+# 杀 session, 全部垫底兜底。
 DIRECT_TRIES = [
+    ("pkg-action-prefs-extras", {"cmd": "startActivity", "intent": {
+        "action": "android.intent.action.APPLICATION_PREFERENCES",
+        "package": "com.teslacoilsw.launcher",
+        "extras": {"destination": "Desktop"},
+        "flags": ["FLAG_ACTIVITY_NEW_TASK",
+                  "FLAG_ACTIVITY_CLEAR_TOP"]}}),
+    ("pkg-main-extras", {"cmd": "startActivity", "intent": {
+        "action": "android.intent.action.MAIN",
+        "package": "com.teslacoilsw.launcher",
+        "extras": {"destination": "Desktop"},
+        "flags": ["FLAG_ACTIVITY_NEW_TASK",
+                  "FLAG_ACTIVITY_CLEAR_TOP"]}}),
+    ("legacy-component", {"cmd": "startActivity", "intent": {
+        "component": LEGACY_COMPONENT,
+        "flags": ["FLAG_ACTIVITY_NEW_TASK"]}}),
     ("component-extras", {"cmd": "startActivity", "intent": {
         "component": SETTINGS_COMPONENT,
         "extras": {"destination": "Desktop"},
         "flags": ["FLAG_ACTIVITY_NEW_TASK",
                   "FLAG_ACTIVITY_CLEAR_TOP"]}}),
-    ("component-typed-extras", {"cmd": "startActivity", "intent": {
-        "component": SETTINGS_COMPONENT,
-        "extras": {"destination": {"type": "string", "value": "Desktop"}},
-        "flags": ["FLAG_ACTIVITY_NEW_TASK"]}}),
-    ("legacy-component", {"cmd": "startActivity", "intent": {
-        "component": LEGACY_COMPONENT,
-        "flags": ["FLAG_ACTIVITY_NEW_TASK"]}}),
     ("component", {"cmd": "startActivity",
                    "intent": {"component": SETTINGS_COMPONENT}}),
-    ("action-prefs", {"cmd": "startActivity", "intent": {
-        "action": "android.intent.action.APPLICATION_PREFERENCES",
-        "package": "com.teslacoilsw.launcher"}}),
 ]
 # 壁纸页判定词: destination 未生效落壁纸选择器时出现, 设置判定须排除
 WALLPAPER_MARKS = ("设置壁纸", "壁纸选择", "选择壁纸", "主题与壁纸")
