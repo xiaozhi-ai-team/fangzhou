@@ -34,6 +34,13 @@ did_quickstart。true 保留仍向导说明 prefs 写入面与 app 读取面可�
 不一致, 或重启 start 又走 Handler 旧任务。改法: 写偏好重启后先
 直拉 NovaLauncher 桌面组件（绕 Handler 入口）, 查 hierarchy 非向导
 再直拉设置; 桌面仍向导也照直拉设置并日志坐实。
+桌面已立设置未到新路（2026-12-28 component-home 进桌面、设置直拉
+各形式全败教训）: 桌面立住后第一手就用与 component-home 同形的
+component 形式直拉 SettingsActivity（不补写偏好不探活重启, 免把已立
+桌面折腾掉）; 不到再长按桌面空白出菜单点「设置」（simulator JSON
+longPress {x,y,durationMs}, host jar Session 命令面实证）, 再上滑
+抽屉点「Nova 设置」图标（JSON swipe {x1,y1,x2,y2,durationMs}）,
+最后才轮换其余直拉形式与旧点法。
 直拉没到设置页才回退旧点法（点过引导进桌面开设置）。
 只警告不失败：深点没走到设置页也 exit 0，首帧硬判据不被深点拖翻；
 走到没走到看日志「深点结果」一行与截图文件。
@@ -71,6 +78,8 @@ LEGACY_COMPONENT = ("com.teslacoilsw.launcher/"
 # 直拉形式轮换(2026-12-28 startActivity component形式 rc=1 后 session 死亡教训):
 # 每试一种先探活, 死了 ensure_session 重拉再试下一种, 不连环杀。
 DIRECT_TRIES = [
+    ("component", {"cmd": "startActivity",
+                   "intent": {"component": SETTINGS_COMPONENT}}),
     ("am-start", {"cmd": "am", "args": ["start", "-n", SETTINGS_COMPONENT]}),
     ("action-prefs", {"cmd": "startActivity", "intent": {
         "action": "android.intent.action.APPLICATION_PREFERENCES",
@@ -81,9 +90,10 @@ DIRECT_TRIES = [
         "package": "com.teslacoilsw.launcher",
         "class": "com.teslacoilsw.launcher.preferences.SettingsActivity",
         "flags": ["FLAG_ACTIVITY_NEW_TASK"]}}),
-    ("component", {"cmd": "startActivity",
-                   "intent": {"component": SETTINGS_COMPONENT}}),
 ]
+# 长按桌面菜单判定词: 菜单项出现任一即菜单已出(设置项另点)
+MENU_MARKS = ("壁纸", "小部件", "主屏幕设置", "桌面设置", "Nova 设置", "设置")
+MENU_SETTINGS = ("Nova 设置", "主屏幕设置", "桌面设置", "设置")
 
 def cmd(session, *rest):
     p = subprocess.run(
@@ -308,6 +318,89 @@ def direct_home(session, apk):
     print("深点桌面未立(仍向导或无节点), 照直拉设置", flush=True)
     return False
 
+def check_settings(session, label, waits=3):
+    # 轮询 hierarchy 判设置页: 多个分类同时出现才算到; 无节点=session疑似死亡
+    for wait in range(waits):
+        time.sleep(3)
+        ns = nodes(session)
+        ts = texts(ns)
+        hits = [m for m in SETTINGS_MARKS if any(m in t for t in ts)]
+        print(f"深点{label}第{wait}查 节点文字: {ts[:20]} 命中: {hits}",
+              flush=True)
+        if len(hits) >= 3:
+            return True
+        if not ns:
+            print(f"深点{label} 无节点, session 疑似死亡", flush=True)
+            return False
+    return False
+
+def try_direct(session, name, payload_obj):
+    print(f"深点直拉[{name}] {json.dumps(payload_obj, ensure_ascii=False)}",
+          flush=True)
+    cmd(session, json.dumps(payload_obj))
+    return check_settings(session, f"直拉[{name}]")
+
+def screen_size(ns):
+    bs = [b for b in (norm_bounds(n) for n in ns) if b]
+    if bs:
+        return max(b[2] for b in bs), max(b[3] for b in bs)
+    return 540, 960
+
+def tap_menu_settings(session, ns, label):
+    # 菜单/抽屉里点设置项: 先按文字点, 不到换坐标点
+    for method in ("text", "coord"):
+        v, _ = find_label(ns, MENU_SETTINGS)
+        if not v:
+            return False
+        print(f"深点{label} 点设置项[{v}] 方式={method}", flush=True)
+        tap_label(session, ns, v, method)
+        if check_settings(session, f"{label}点设置[{method}]", waits=2):
+            return True
+        ns = nodes(session)
+    return False
+
+def long_press_menu(session):
+    # 长按桌面空白出菜单点设置: JSON longPress {x,y,durationMs}
+    # (host jar Session 命令面实证); 多个空白点轮换, 菜单判定词命中即点设置
+    ns = nodes(session)
+    w, h = screen_size(ns)
+    for fx, fy in ((0.5, 0.45), (0.5, 0.30), (0.25, 0.45), (0.75, 0.60)):
+        x, y = int(w * fx), int(h * fy)
+        payload = {"cmd": "longPress", "x": x, "y": y, "durationMs": 900}
+        print(f"深点长按桌面 {json.dumps(payload)}", flush=True)
+        cmd(session, json.dumps(payload))
+        time.sleep(3)
+        ns = nodes(session)
+        ts = texts(ns)
+        menu = [m for m in MENU_MARKS if any(m in t for t in ts)]
+        print(f"深点长按后 节点文字: {ts[:20]} 菜单命中: {menu}", flush=True)
+        if len([m for m in menu if m != "设置"]) >= 1 and \
+                any(any(s in t for t in ts) for s in MENU_SETTINGS):
+            if tap_menu_settings(session, ns, "长按菜单"):
+                return True
+        if not ns:
+            print("深点长按后无节点, session 疑似死亡", flush=True)
+            return False
+    print("深点长按桌面未出菜单或点设置未到", flush=True)
+    return False
+
+def drawer_route(session):
+    # 上滑开抽屉点 Nova 设置图标: JSON swipe {x1,y1,x2,y2,durationMs}
+    ns = nodes(session)
+    w, h = screen_size(ns)
+    payload = {"cmd": "swipe", "x1": w // 2, "y1": int(h * 0.80),
+               "x2": w // 2, "y2": int(h * 0.30), "durationMs": 400}
+    print(f"深点上滑抽屉 {json.dumps(payload)}", flush=True)
+    cmd(session, json.dumps(payload))
+    time.sleep(3)
+    ns = nodes(session)
+    ts = texts(ns)
+    print(f"深点抽屉 节点文字: {ts[:30]}", flush=True)
+    if any("Nova 设置" in t for t in ts):
+        return tap_menu_settings(session, ns, "抽屉")
+    print("深点抽屉未见 Nova 设置图标", flush=True)
+    return False
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--session", required=True)
@@ -325,33 +418,29 @@ def main():
         write_wizard_done(args.session)
         restart_with_pref(args.session, args.apk)
     # 先直拉 NovaLauncher 桌面立住, 再直拉设置(绕 Handler 入口教训)
+    home_up = False
     if ensure_session(args.session, args.apk):
-        direct_home(args.session, args.apk)
-    # 主路: 直拉形式轮换, 每试一种探活 session, 死了重拉再试下一种
+        home_up = direct_home(args.session, args.apk)
+    if home_up:
+        # 桌面已立: 第一手 component 形式直拉设置(与 component-home 同形),
+        # 不补写偏好不探活重启, 免折腾掉已立桌面; 不到走长按菜单/抽屉新路
+        reached = try_direct(args.session, *DIRECT_TRIES[0])
+        if not reached:
+            reached = long_press_menu(args.session)
+        if not reached and ensure_session(args.session, args.apk):
+            # 长按可能把桌面弄乱, 抽屉前先 component-home 重新立桌面
+            direct_home(args.session, args.apk)
+            reached = drawer_route(args.session)
+    # 主路: 其余直拉形式轮换, 每试一种探活 session, 死了重拉再试下一种
     # session 若被直拉杀掉重拉, 数据是否保留未知, 每试前补写一次偏好
-    for name, payload_obj in DIRECT_TRIES:
+    for name, payload_obj in (DIRECT_TRIES[1:] if home_up else DIRECT_TRIES):
+        if reached:
+            break
         if not ensure_session(args.session, args.apk):
             print(f"深点直拉[{name}] session 拉不活, 跳过", flush=True)
             continue
         write_wizard_done(args.session)
-        print(f"深点直拉[{name}] {json.dumps(payload_obj, ensure_ascii=False)}",
-              flush=True)
-        cmd(args.session, json.dumps(payload_obj))
-        for wait in range(3):
-            time.sleep(3)
-            out_nodes = nodes(args.session)
-            ts = texts(out_nodes)
-            hits = [m for m in SETTINGS_MARKS if any(m in t for t in ts)]
-            print(f"深点直拉[{name}]第{wait}查 节点文字: {ts[:20]} 命中: {hits}",
-                  flush=True)
-            if len(hits) >= 3:
-                reached = True
-                break
-            if not out_nodes:
-                print(f"深点直拉[{name}] session 疑似死亡, 换下一种", flush=True)
-                break
-        if reached:
-            break
+        reached = try_direct(args.session, name, payload_obj)
     prev_sig, stuck = None, 0
     for step in range(14 if not reached else 0):
         ns = nodes(args.session)
