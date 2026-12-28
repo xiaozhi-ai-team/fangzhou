@@ -398,13 +398,32 @@ def tap_menu_settings(session, ns, label):
         ns = nodes(session)
     return False
 
+def blank_points(ns, w, h):
+    # 长按空白点校准(2026-12-28 固定比例点中图标出应用菜单教训):
+    # 按 hierarchy 节点 bounds 占用图选点——网格候选逐个查是否落在
+    # 任一节点 bounds(外扩12px)内, 只留真空白; 排序偏中上部
+    # (避状态栏/搜索条/底栏), 最多6点。无空白退回固定比例点。
+    occupied = [b for b in (norm_bounds(n) for n in ns) if b]
+    pts = []
+    for fy in (0.35, 0.45, 0.55, 0.25, 0.65, 0.75):
+        for fx in (0.5, 0.25, 0.75, 0.12, 0.88):
+            x, y = int(w * fx), int(h * fy)
+            if any(b[0] - 12 <= x <= b[2] + 12 and
+                   b[1] - 12 <= y <= b[3] + 12 for b in occupied):
+                continue
+            pts.append((x, y))
+    print(f"深点长按空白点校准: 占用节点{len(occupied)} 空白候选{pts[:6]}",
+          flush=True)
+    return pts[:6] or [(int(w * fx), int(h * fy)) for fx, fy in
+                        ((0.5, 0.45), (0.5, 0.30), (0.25, 0.45), (0.75, 0.60))]
+
 def long_press_menu(session):
     # 长按桌面空白出菜单点设置: JSON longPress {x,y,durationMs}
-    # (host jar Session 命令面实证); 多个空白点轮换, 菜单判定词命中即点设置
+    # (host jar Session 命令面实证); 空白点按占用图校准轮换,
+    # 菜单判定词命中即点设置
     ns = nodes(session)
     w, h = screen_size(ns)
-    for fx, fy in ((0.5, 0.45), (0.5, 0.30), (0.25, 0.45), (0.75, 0.60)):
-        x, y = int(w * fx), int(h * fy)
+    for x, y in blank_points(ns, w, h):
         payload = {"cmd": "longPress", "x": x, "y": y, "durationMs": 900}
         print(f"深点长按桌面 {json.dumps(payload)}", flush=True)
         cmd(session, json.dumps(payload))
@@ -423,8 +442,57 @@ def long_press_menu(session):
     print("深点长按桌面未出菜单或点设置未到", flush=True)
     return False
 
+def tap_exact(session, ns, label):
+    # 精确文字节点点: 先坐标(bounds中心)后按文字, 防子串误点
+    # (抽屉里 Nova Launcher 与 Nova 设置并存, 子串 Nova 会点错)
+    for n in ns:
+        b = norm_bounds(n)
+        vals = [str(n.get(k) or "") for k in
+                ("text", "contentDescription", "content-desc", "desc", "label")]
+        if label in vals and b:
+            x, y = (b[0] + b[2]) // 2, (b[1] + b[3]) // 2
+            print(f"深点精确点[{label}] bounds={b} 中心={x},{y}", flush=True)
+            out = cmd(session, "tap", "--x", str(x), "--y", str(y))
+            if '"ok":true' in out or '"ok": true' in out:
+                return True
+    out = cmd(session, "tap", "--text", label)
+    return '"ok":true' in out or '"ok": true' in out
+
+def drawer_search_settings(session, ns):
+    # 抽屉已到(2026-12-28 节点 主屏幕/Nova Launcher/搜索应用 实况):
+    # 点搜索框输入 Nova 设置过滤, 点结果; 输入命令面未实证,
+    # 多形式轮换(inputText/typeText/text/key), 任一生效节点会出现结果
+    if not tap_exact(session, ns, "搜索应用"):
+        print("深点抽屉搜索框点不到", flush=True)
+        return False
+    time.sleep(2)
+    for payload in ({"cmd": "inputText", "text": "Nova 设置"},
+                    {"cmd": "typeText", "text": "Nova 设置"},
+                    {"cmd": "text", "text": "Nova 设置"},
+                    {"cmd": "input", "text": "Nova 设置"}):
+        print(f"深点抽屉搜索输入 {json.dumps(payload, ensure_ascii=False)}",
+              flush=True)
+        cmd(session, json.dumps(payload))
+        time.sleep(2)
+        ns = nodes(session)
+        ts = texts(ns)
+        print(f"深点抽屉搜索后 节点文字: {ts[:30]}", flush=True)
+        if any(t == "Nova 设置" for t in ts):
+            if tap_exact(session, ns, "Nova 设置") and \
+                    check_settings(session, "抽屉搜索点Nova设置", waits=3):
+                return True
+            ns = nodes(session)
+        if "no running session" in LAST_RAW:
+            print("深点抽屉搜索 session死亡", flush=True)
+            return False
+    print("深点抽屉搜索未出 Nova 设置结果", flush=True)
+    return False
+
 def drawer_route(session):
-    # 上滑开抽屉点 Nova 设置图标: JSON swipe {x1,y1,x2,y2,durationMs}
+    # 上滑开抽屉: JSON swipe {x1,y1,x2,y2,durationMs}
+    # 抽屉实况节点 主屏幕/Nova Launcher/搜索应用(无 Nova 设置图标直达):
+    # 路1 搜索 Nova 设置; 路2 点 Nova Launcher 图标(可能进设置/桌面,
+    # 进桌面则长按该图标出菜单点设置); 路3 长按 Nova Launcher 图标
     ns = nodes(session)
     w, h = screen_size(ns)
     payload = {"cmd": "swipe", "x1": w // 2, "y1": int(h * 0.80),
@@ -435,9 +503,38 @@ def drawer_route(session):
     ns = nodes(session)
     ts = texts(ns)
     print(f"深点抽屉 节点文字: {ts[:30]}", flush=True)
-    if any("Nova 设置" in t for t in ts):
-        return tap_menu_settings(session, ns, "抽屉")
-    print("深点抽屉未见 Nova 设置图标", flush=True)
+    if any(t == "Nova 设置" for t in ts):
+        if tap_exact(session, ns, "Nova 设置") and \
+                check_settings(session, "抽屉点Nova设置", waits=3):
+            return True
+        ns = nodes(session); ts = texts(ns)
+    if any("搜索应用" in t for t in ts):
+        if drawer_search_settings(session, ns):
+            return True
+        ns = nodes(session); ts = texts(ns)
+    if any(t == "Nova Launcher" for t in ts):
+        # 长按图标先于点图标: 长按菜单含设置入口概率高, 点图标只回桌面
+        v, n = find_label(ns, ("Nova Launcher",))
+        b = norm_bounds(n) if n else None
+        if b:
+            x, y = (b[0] + b[2]) // 2, (b[1] + b[3]) // 2
+            payload = {"cmd": "longPress", "x": x, "y": y, "durationMs": 900}
+            print(f"深点抽屉长按Nova Launcher {json.dumps(payload)}",
+                  flush=True)
+            cmd(session, json.dumps(payload))
+            time.sleep(3)
+            ns = nodes(session); ts = texts(ns)
+            print(f"深点抽屉长按后 节点文字: {ts[:30]}", flush=True)
+            if any(any(s in t for t in ts) for s in MENU_SETTINGS):
+                if tap_menu_settings(session, ns, "抽屉长按菜单"):
+                    return True
+                ns = nodes(session); ts = texts(ns)
+        if any(t == "Nova Launcher" for t in ts):
+            print("深点抽屉点 Nova Launcher 图标", flush=True)
+            tap_exact(session, ns, "Nova Launcher")
+            if check_settings(session, "抽屉点NovaLauncher", waits=3):
+                return True
+    print("深点抽屉三路未到设置", flush=True)
     return False
 
 def main():
