@@ -110,7 +110,8 @@ jobs:
           echo "APK sha256: $(sha256sum "/tmp/apk/${{ matrix.apk }}" | cut -d' ' -f1)" | tee -a "logs/${{ matrix.apk }}-smoke.log"
           start=$(date +%s)
           set -o pipefail
-          sudo unshare -n bash -c "
+          # smoke 步超时（slim9 页面状态滞后误判挂起教训）：300 秒封顶防烧额度
+          timeout --signal=TERM 300 sudo unshare -n bash -c "
             ip link set lo up 2>/dev/null || true
             unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
             cd $PWD
