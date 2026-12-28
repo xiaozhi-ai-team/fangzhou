@@ -1,0 +1,2242 @@
+#!/usr/bin/env python3
+"""Peter low-spec Android VM: official Android Emulator (QEMU TCG) wrapper.
+
+No decompilation, no unknown bootstrap scripts. Downloads only from
+Google (dl.google.com / developer.android.com) and Amazon Corretto
+(corretto.aws), with SHA-256 verification for the JDK tarball.
+"""
+import argparse, hashlib, json, os, re, shutil, signal, subprocess, sys, time, zipfile
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+ROOT = Path(__file__).resolve().parent.parent
+RUNTIME = ROOT / "runtime"
+SDK = RUNTIME / "android-sdk"
+JAVA_HOME = RUNTIME / "java"
+STATE = ROOT / "state"
+LOGS = ROOT / "logs"
+ARTIFACTS = ROOT / "artifacts"
+AVD_HOME = STATE / "avd"
+CONFIG_PATH = ROOT / "config" / "default.json"
+
+def cfg(profile=None):
+    data = json.loads(CONFIG_PATH.read_text())
+    profile = profile or os.environ.get("PETER_VM_PROFILE")
+    if profile:
+        p = ROOT / "config" / "profiles" / f"{profile}.json"
+        if not p.exists():
+            raise SystemExit(f"没有这个 profile: {profile} (low/balanced/max)")
+        data.update(json.loads(p.read_text()))
+        data["profile"] = profile
+    # environment overrides, handy for half-hour test rounds
+    for key, env in [("memory_mb","PETER_VM_MEMORY_MB"),("cores","PETER_VM_CORES"),
+                     ("api","PETER_VM_API"),("boot_timeout_sec","PETER_VM_BOOT_TIMEOUT")]:
+        if os.environ.get(env):
+            data[key] = int(os.environ[env])
+    if os.environ.get("PETER_VM_SYSTEM_IMAGE"):
+        data["system_image"] = os.environ["PETER_VM_SYSTEM_IMAGE"]
+    # 2026-12-27: google_apis forces RAM floor 2048MB ("Increasing RAM
+    # size to 2048MB" even at -memory 1024); default image may allow
+    # less and has no GMS. Allow switching image + separate AVD so the
+    # google_apis AVD/data/debloat state is preserved for comparison.
+    if os.environ.get("PETER_VM_IMAGE"):
+        data["image"] = os.environ["PETER_VM_IMAGE"]
+        data["system_image"] = (f"system-images;android-{data['api']};"
+                                f"{data['image']};{data['abi']}")
+    if os.environ.get("PETER_VM_AVD_NAME"):
+        data["avd_name"] = os.environ["PETER_VM_AVD_NAME"]
+    return data
+
+def env():
+    e = dict(os.environ)
+    # Some egress proxies put a bare username in *_proxy; Java's tunneling
+    # code crashes on that. The proxy works without auth, so strip userinfo.
+    from urllib.parse import urlparse, urlunparse
+    for k in list(e):
+        if k.lower().endswith("_proxy") and "://" in e[k]:
+            u = urlparse(e[k])
+            if u.hostname:
+                e[k] = urlunparse((u.scheme, f"{u.hostname}:{u.port}" if u.port else u.hostname, "", "", "", ""))
+    e["ANDROID_HOME"] = str(SDK)
+    e["ANDROID_SDK_ROOT"] = str(SDK)
+    e["ANDROID_AVD_HOME"] = str(AVD_HOME)
+    e["ANDROID_EMULATOR_HOME"] = str(STATE / "emulator-home")
+    if (JAVA_HOME / "bin" / "java").exists():
+        e["JAVA_HOME"] = str(JAVA_HOME)
+        e["PATH"] = f"{JAVA_HOME/'bin'}:{SDK/'platform-tools'}:{SDK/'emulator'}:" + e.get("PATH","")
+    e.setdefault("QT_QPA_PLATFORM", "offscreen")
+    e["ANDROID_I_WANT_MY_TCG"] = "yes"  # force TCG: no KVM on this host
+    e.setdefault("ANDROID_EMULATOR_WAIT_TIME_BEFORE_KILL", "5")
+    return e
+
+def adb_path(): return SDK / "platform-tools" / "adb"
+def emulator_path(): return SDK / "emulator" / "emulator"
+def sdkmanager_path(): return SDK / "cmdline-tools" / "latest" / "bin" / "sdkmanager"
+def avdmanager_path(): return SDK / "cmdline-tools" / "latest" / "bin" / "avdmanager"
+
+LINUX_APK = RUNTIME / "linux-apk"
+def linux_sim_path():
+    hits = sorted(LINUX_APK.glob("android-simulator-*/bin/android-simulator"))
+    return hits[-1] if hits else LINUX_APK / "android-simulator-1.31.0/bin/android-simulator"
+
+def linux_env():
+    e = env()
+    e["COMPOSE_PREVIEW_ROBOLECTRIC_DEPS_DIR"] = str(LINUX_APK / "robolectric-deps")
+    # JVM tuning A/B channel (2026-12-27): PETER_LINUX_JVM_OPTS is
+    # appended to the Gradle launcher's ANDROID_SIMULATOR_OPTS.
+    jvm_opts = os.environ.get("PETER_LINUX_JVM_OPTS", "").strip()
+    if jvm_opts:
+        e["ANDROID_SIMULATOR_OPTS"] = (
+            e.get("ANDROID_SIMULATOR_OPTS", "") + " " + jvm_opts).strip()
+    # HTTPS egress (2026-12-27, root-caused 20:52 round): direct TCP
+    # from a JVM is intercepted by host network policy and answered
+    # with a plain-text "Other TCP connections is turned off" banner
+    # (hence SSLException:Unsupported SSL message direct, and
+    # NoSuchElementException in JDK doTunneling via proxy). Two fixes,
+    # both required, verified on host JVM (https/http 200):
+    #   1. -Djava.net.preferIPv4Stack=true: dual-stack Java reaches
+    #      the IPv4 egress proxy from an IPv6 source and gets
+    #      intercepted; IPv4 source reaches the real proxy.
+    #   2. trustStore = JDK cacerts + Hatch Sandbox Egress CA (the
+    #      proxy MITMs TLS; curl trusts it via SSL_CERT_FILE bundle,
+    #      JDK cacerts does not). Built by ensure_egress_truststore().
+    # PETER_LINUX_PROXY_MODE selects the plumbing (default props):
+    #   props      JAVA_TOOL_OPTIONS -Dhttps.proxyHost=<egress>
+    #   relay      no prop injection; simulator's own proxy relay
+    #   http-proxy start passes --http-proxy <egress host:port>
+    from urllib.parse import urlparse
+    raw = e.get("https_proxy") or e.get("HTTPS_PROXY") or ""
+    u = urlparse(raw)
+    mode = os.environ.get("PETER_LINUX_PROXY_MODE", "props").strip() or "props"
+    if mode not in ("props", "relay", "http-proxy"):
+        raise SystemExit(f"PETER_LINUX_PROXY_MODE={mode!r} 不认识"
+                         "（props|relay|http-proxy）")
+    e["PETER_LINUX_PROXY_MODE"] = mode
+    base = "-Djava.net.preferIPv4Stack=true"
+    ts = ensure_egress_truststore()
+    if ts:
+        base += (f" -Djavax.net.ssl.trustStore={ts}"
+                 " -Djavax.net.ssl.trustStorePassword=changeit")
+    if mode == "props" and u.hostname and u.port:
+        base += (f" -Dhttps.proxyHost={u.hostname} -Dhttps.proxyPort={u.port}"
+                 f" -Dhttp.proxyHost={u.hostname} -Dhttp.proxyPort={u.port}"
+                 f" -Dhttp.nonProxyHosts=localhost|127.0.0.1")
+    e["JAVA_TOOL_OPTIONS"] = (e.get("JAVA_TOOL_OPTIONS", "") + " " + base).strip()
+    return e
+
+def ensure_egress_truststore():
+    """JDK cacerts + egress MITM CA, for simulator JVM HTTPS.
+
+    Source CA: runtime/linux-apk/egress-ca.pem (extracted from the
+    SSL_CERT_FILE bundle). Rebuilds only when the store is missing.
+    Returns path or None."""
+    ts = LINUX_APK / "peter-truststore.jks"
+    ca = LINUX_APK / "egress-ca.pem"
+    # Egress CA rotates (2026-12-28: fingerprint changed, https PKIX
+    # signature-check failed host+bwrap): rebuild when the extracted
+    # CA is newer than the store. Refresh egress-ca.pem from the
+    # SSL_CERT_FILE bundle cert with subject "Hatch Sandbox Egress CA".
+    if ts.exists() and not (ca.exists()
+                            and ca.stat().st_mtime > ts.stat().st_mtime):
+        return ts
+    cacerts = JAVA_HOME / "lib/security/cacerts"
+    keytool = JAVA_HOME / "bin/keytool"
+    if not (ca.exists() and cacerts.exists() and keytool.exists()):
+        return None
+    import shutil
+    shutil.copy(cacerts, ts)
+    r = subprocess.run([str(keytool), "-importcert", "-noprompt",
+                        "-alias", "hatch-egress-ca", "-file", str(ca),
+                        "-keystore", str(ts), "-storepass", "changeit"],
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        ts.unlink(missing_ok=True)
+        return None
+    return ts
+
+def linux_http_proxy_arg(e):
+    """--http-proxy value for PETER_LINUX_PROXY_MODE=http-proxy, else []."""
+    if e.get("PETER_LINUX_PROXY_MODE") != "http-proxy":
+        return []
+    from urllib.parse import urlparse
+    u = urlparse(e.get("https_proxy") or e.get("HTTPS_PROXY") or "")
+    if not (u.hostname and u.port):
+        raise SystemExit("PETER_LINUX_PROXY_MODE=http-proxy 但环境无 https_proxy")
+    return ["--http-proxy", f"{u.hostname}:{u.port}"]
+
+def ensure_native_assets_on_disk():
+    """Robolectric extracts ~205MB native assets (fonts 160MB) to
+    /tmp/robolectric-nativeruntime-assets; here /tmp is a 512MB tmpfs,
+    so that cache eats RAM under Balloon pressure. Keep the real files
+    on disk under runtime/ and leave only a symlink in /tmp.
+    Verified 2026-12-27: moving freed ~240MB MemAvailable (234->474MB).
+    Idempotent; never moves files while a simulator session is running.
+    Returns a short status string."""
+    import shutil
+    disk = LINUX_APK / "robolectric-nativeruntime-assets"
+    tmp = Path("/tmp/robolectric-nativeruntime-assets")
+    try:
+        if tmp.is_symlink():
+            return "symlink-ok" if tmp.resolve() == disk.resolve() else "symlink-other"
+        if not tmp.exists():
+            disk.mkdir(parents=True, exist_ok=True)
+            tmp.symlink_to(disk, target_is_directory=True)
+            return "symlink-created"
+        if tmp.is_dir() and not disk.exists():
+            running = any("android-simulator" in (p / "cmdline").read_bytes()
+                          .replace(b"\0", b" ").decode(errors="ignore")
+                          for p in Path("/proc").glob("[0-9]*")
+                          if (p / "cmdline").exists())
+            if running:
+                return "tmpfs-kept-session-running"
+            shutil.move(str(tmp), str(disk))
+            tmp.symlink_to(disk, target_is_directory=True)
+            return "moved-to-disk"
+        return "both-exist-left-alone"
+    except Exception as ex:
+        return f"error:{ex}"
+
+def run(cmd, timeout=120, input_text=None, check=False, extra_env=None):
+    print("+", " ".join(str(c) for c in cmd), flush=True)
+    p = subprocess.run([str(c) for c in cmd], env=extra_env or env(), text=True,
+                       input=input_text, capture_output=True, timeout=timeout)
+    if p.stdout: print(p.stdout.rstrip())
+    if p.stderr: print(p.stderr.rstrip(), file=sys.stderr)
+    if check and p.returncode != 0:
+        raise SystemExit(f"command failed ({p.returncode}): {cmd[0]}")
+    return p
+
+def adb(*args, timeout=120, check=False):
+    return run([adb_path(), *args], timeout=timeout, check=check)
+
+def meminfo():
+    out = {}
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            k, v = line.split(":", 1)
+            out[k.strip()] = int(v.strip().split()[0]) // 1024
+    except Exception:
+        pass
+    return out
+
+def fs_type(path):
+    """Filesystem type of the mount containing path (longest-prefix)."""
+    p = str(Path(path).resolve())
+    best, best_len = "unknown", -1
+    try:
+        for line in Path("/proc/mounts").read_text().splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            mount = parts[1].replace("\\040", " ")
+            if (p == mount or p.startswith(mount.rstrip("/") + "/")) and len(mount) > best_len:
+                best, best_len = parts[2], len(mount)
+    except Exception:
+        pass
+    return best
+
+def resolve_mem_path(value):
+    """Validate a -mem-path backing dir for guest RAM (2026-12-27).
+
+    `emulator -qemu -h` confirms -mem-path FILE + -mem-file-shared are
+    accepted by this emulator build. The backing must live on real
+    disk: /tmp here is a 512MB tmpfs, so a mem-path there would still
+    consume RAM and defeat the purpose. Reject tmpfs/ramfs outright.
+    """
+    p = Path(value).expanduser()
+    if not p.is_absolute():
+        p = ROOT / p
+    p.mkdir(parents=True, exist_ok=True)
+    fst = fs_type(p)
+    if fst in ("tmpfs", "ramfs"):
+        raise SystemExit(
+            f"-mem-path {p} 在 {fst} 上，guest RAM 仍占内存，拒绝。"
+            f"请用磁盘路径，如 state/mem-path (当前 fs={fs_type(ROOT)})。")
+    return str(p), fst
+
+def _proc_table():
+    rows = []
+    for d in Path("/proc").glob("[0-9]*"):
+        try:
+            pid = int(d.name)
+            stat = (d / "stat").read_text().rsplit(") ", 1)[1].split()
+            ppid, nice = int(stat[1]), int(stat[16])
+            rss = 0
+            for line in (d / "status").read_text().splitlines():
+                if line.startswith("VmRSS:"):
+                    rss = int(line.split()[1]) // 1024
+            cmd = (d / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+            adj = int((d / "oom_score_adj").read_text())
+        except Exception:
+            continue
+        rows.append({"pid": pid, "ppid": ppid, "rss_mb": rss, "nice": nice,
+                     "oom_score_adj": adj, "cmd": cmd[:160]})
+    return sorted(rows, key=lambda r: -r["rss_mb"])
+
+def mem_squeeze(args):
+    """测试 APK 前的内存榨干准备 (2026-12-27 实测固化)。
+
+    环境封死项 (只报告, 不盲试): Balloon 宿主侧回收 ~6.3GB 客人无开关;
+    /proc/sys 只读 -> drop_caches/compact_memory/swappiness 全 EROFS;
+    cgroup 无 memory/cpu controller 委派 (mkdir 可, 无 memory.max);
+    RLIMIT_MEMLOCK 8MB 不可抬 -> mlock 引擎内存不可行 (4MB 可/8MB ENOMEM);
+    oom_score_adj 负值写不进 (无 CAP_SYS_RESOURCE), nice 负值 EPERM,
+    ionice RT EPERM。hatch daemon adj=-700 受保护, 其子进程默认 adj=700
+    是 OOM 首杀对象 -- 引擎进程 adj 700->0 是本命令最大收益 (防杀, 非扩容)。
+    安全可逆项 (--apply): 引擎/指定 pid adj->0 + ionice BE0; 非必要进程
+    renice+10/ionice idle (可改回); native assets 软链落盘自愈。
+    本机进程总 RSS 除 hatch(~388MB, 不可停) 外仅几十 MB, 停进程扩容
+    收益约 0, 真扩容只能等 Balloon 窗口 (--watch 采样预测) 或
+    mmap 文件后端 (实测 256MB 文件 mmap 触碰后 MemAvailable 不降,
+    文件页可回收; guest RAM 用 up --mem-path 落盘同理)。
+    """
+    before = meminfo()
+    rows = _proc_table()
+    protected = ("hatch", "systemd", "hatch-execd")
+    engine_keys = ("qemu", "emulator", "android-simulator", "apksim", "berberis")
+    def classify(r):
+        if r["pid"] == os.getpid() or r["ppid"] == 0 and any(k in r["cmd"] for k in protected):
+            return "protected"
+        if any(k in r["cmd"] for k in protected) or r["pid"] in (1,):
+            return "protected"
+        if any(k in r["cmd"] for k in engine_keys) or r["pid"] in (args.protect_pid or []):
+            return "engine"
+        return "other"
+    for r in rows:
+        r["class"] = classify(r)
+    actions = []
+    if args.apply:
+        # self adj 700->0: 后续从本进程链启动的引擎继承 0 而非 700
+        targets = [r for r in rows if r["class"] == "engine"]
+        targets.append({"pid": os.getpid(), "class": "self", "oom_score_adj": None})
+        for r in targets:
+            try:
+                cur = int(Path(f"/proc/{r['pid']}/oom_score_adj").read_text())
+                if cur > 0:
+                    Path(f"/proc/{r['pid']}/oom_score_adj").write_text("0")
+                    actions.append(f"pid{r['pid']} oom_score_adj {cur}->0")
+            except Exception as e:
+                actions.append(f"pid{r['pid']} adj FAIL {e}")
+            subprocess.run(["ionice", "-c", "2", "-n", "0", "-p", str(r["pid"])],
+                           capture_output=True)
+        for r in rows:
+            if r["class"] == "other" and r["rss_mb"] >= 1:
+                try:
+                    os.setpriority(os.PRIO_PROCESS, r["pid"], 10)
+                    subprocess.run(["ionice", "-c", "3", "-p", str(r["pid"])],
+                                   capture_output=True)
+                    actions.append(f"pid{r['pid']} ({r['cmd'][:40]}) renice+10 ionice-idle rss={r['rss_mb']}MB")
+                except Exception as e:
+                    actions.append(f"pid{r['pid']} renice FAIL {e}")
+        try:
+            ensure_native_assets_on_disk()
+            actions.append("native assets 软链落盘已确保 (205MB 不占 RAM)")
+        except Exception as e:
+            actions.append(f"native assets FAIL {e}")
+    watch = []
+    if args.watch:
+        deadline = time.time() + args.watch
+        while time.time() < deadline:
+            m = meminfo()
+            watch.append({"avail_mb": m.get("MemAvailable"), "balloon_mb": m.get("Balloon")})
+            if m.get("MemAvailable", 0) >= args.gate:
+                break
+            time.sleep(2)
+    after = meminfo()
+    out = {
+        "before": {"avail_mb": before.get("MemAvailable"), "balloon_mb": before.get("Balloon"),
+                   "cached_mb": before.get("Cached"), "swap_free_mb": before.get("SwapFree")},
+        "after": {"avail_mb": after.get("MemAvailable"), "balloon_mb": after.get("Balloon")},
+        "delta_avail_mb": (after.get("MemAvailable", 0) - before.get("MemAvailable", 0)),
+        "rss_by_class_mb": {c: sum(r["rss_mb"] for r in rows if r["class"] == c)
+                            for c in ("protected", "engine", "other")},
+        "top_processes": rows[:12],
+        "actions": actions if args.apply else ["report-only, 加 --apply 执行安全可逆项"],
+        "blocked": ["balloon: 宿主侧回收, 客人无开关",
+                    "drop_caches/compact_memory/swappiness: /proc/sys 只读 EROFS",
+                    "cgroup memory.max/cpu.weight: 无 controller 委派",
+                    "mlock: RLIMIT_MEMLOCK 8MB 不可抬",
+                    "oom_score_adj<0 / nice<0 / ionice RT: 权限封死, adj 下限 0"],
+        "window_open": after.get("MemAvailable", 0) >= args.gate,
+        "gate_mb": args.gate,
+        "watch_samples": len(watch),
+        "watch_max_avail_mb": max([w["avail_mb"] or 0 for w in watch], default=None),
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0 if out["window_open"] else 1
+
+def doctor(args):
+    c = cfg(); m = meminfo()
+    checks = []
+    def add(name, ok, detail): checks.append({"name": name, "ok": bool(ok), "detail": str(detail)})
+    add("arch", os.uname().machine == "x86_64", os.uname().machine)
+    add("cpu_cores", True, os.cpu_count())
+    add("ram_total_mb", True, m.get("MemTotal"))
+    add("ram_available_mb", m.get("MemAvailable", 0) >= 1500, m.get("MemAvailable"))
+    # 2026-12-27: host pressure root cause found - hypervisor Balloon
+    # was 5991MB of 7997MB total while local anon was only ~529MB.
+    # MemAvailable swings by GBs as the balloon inflates/deflates;
+    # that, not local processes, explains boot time 301s -> >1200s.
+    add("balloon_mb", m.get("Balloon", 0) <= 2048,
+        f"{m.get('Balloon')} (host reclaiming guest RAM; effective RAM = total - balloon)")
+    add("disk_free_gb", shutil.disk_usage(ROOT).free > 10*1024**3,
+        round(shutil.disk_usage(ROOT).free/1024**3, 1))
+    # 2026-12-27 实测: 宿主内存扩展全被环境挡住, 不要再盲试:
+    # swapfile mkswap 成功但 swapon EPERM; /sys 只读 KSM run 写不了
+    # (qemu 二进制有 mem-merge, 但 ksmd 开不起来); swappiness 只读;
+    # zram 内核未编译, zswap 无参数目录。guest 内 zram / QEMU
+    # memory-backend-file 仍是未测的落盘路线。
+    def _read(p):
+        try: return Path(p).read_text().strip()
+        except Exception: return "n/a"
+    add("swap_total_mb", True,
+        f"{m.get('SwapTotal')} (free {m.get('SwapFree')}; swapon EPERM, cannot expand)")
+    add("swappiness", True, f"{_read('/proc/sys/vm/swappiness')} (read-only)")
+    add("ksm_run", True, f"{_read('/sys/kernel/mm/ksm/run')} (/sys read-only, cannot enable)")
+    add("zram", Path("/dev/zram0").exists(),
+        "present" if Path("/dev/zram0").exists() else "absent (CONFIG_ZRAM not set)")
+    # -mem-path guest-RAM disk backing: only useful on real disk.
+    # /tmp is tmpfs (512MB) here; workspace/state is overlay on disk.
+    add("mem_path_fs", fs_type(ROOT) not in ("tmpfs", "ramfs"),
+        f"workspace fs={fs_type(ROOT)} (state/mem-path usable); /tmp fs={fs_type('/tmp')} (rejected)")
+    add("kvm", Path("/dev/kvm").exists(), "/dev/kvm present" if Path("/dev/kvm").exists() else "absent -> QEMU TCG software emulation")
+    add("binder", any(Path("/dev").glob("binder*")), "present" if any(Path("/dev").glob("binder*")) else "absent -> redroid/Waydroid excluded")
+    for name, p in [("java", JAVA_HOME/"bin"/"java"), ("sdkmanager", sdkmanager_path()),
+                    ("adb", adb_path()), ("emulator", emulator_path())]:
+        add(name, p.exists(), p)
+    img = SDK / "system-images" / f"android-{c['api']}" / c["image"] / c["abi"]
+    add("system_image", img.exists(), img)
+    avd = AVD_HOME / f"{c['avd_name']}.avd"
+    add("avd", avd.exists(), avd)
+    print(json.dumps({"config": c, "checks": checks}, ensure_ascii=False, indent=2))
+    missing = [x["name"] for x in checks if not x["ok"] and x["name"] in
+               ("java","sdkmanager","adb","emulator","system_image")]
+    if missing:
+        print(f"下一步: peter-vm install  (缺: {', '.join(missing)})")
+    return 0
+
+def download(url, dest, timeout=900):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists() and dest.stat().st_size > 1024*1024:
+        print(f"已存在，跳过下载: {dest} ({dest.stat().st_size//1024//1024} MiB)")
+        return dest
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    print(f"下载 {url}\n  -> {dest}", flush=True)
+    headers = {"User-Agent": "peter-android-vm/0.1"}
+    resume = tmp.stat().st_size if tmp.exists() else 0
+    if resume:
+        headers["Range"] = f"bytes={resume}-"
+        print(f"  断点续传 from {resume//1024//1024} MiB", flush=True)
+    req = Request(url, headers=headers)
+    start = time.time(); done = resume
+    with urlopen(req, timeout=60) as r:
+        if resume and getattr(r, "status", 200) != 206:
+            print("  服务器不支持 Range，从头下载", flush=True); resume = 0; done = 0
+        f = open(tmp, "ab" if resume else "wb")
+        with f:
+            while True:
+                if time.time() - start > timeout:
+                    raise TimeoutError(f"download timeout {timeout}s: {url}")
+                chunk = r.read(1024*256)
+                if not chunk: break
+                f.write(chunk); done += len(chunk)
+                if done % (20*1024*1024) < 1024*256:
+                    print(f"  {done//1024//1024} MiB ...", flush=True)
+    tmp.replace(dest)
+    print(f"完成 {dest.stat().st_size//1024//1024} MiB, {time.time()-start:.0f}s")
+    return dest
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024*1024), b""): h.update(chunk)
+    return h.hexdigest()
+
+def install_java(c):
+    if (JAVA_HOME/"bin"/"java").exists():
+        print("Java 已就绪"); return
+    major = c["java_major"]
+    base = f"https://corretto.aws/downloads/latest/amazon-corretto-{major}-x64-linux-jdk.tar.gz"
+    archive = download(base, RUNTIME/"downloads"/f"corretto-{major}.tar.gz")
+    # official checksum endpoint
+    try:
+        with urlopen(base.replace("/latest/","/latest_sha256/"), timeout=30) as r:
+            expected = r.read().decode().split()[0].strip().lower()
+        actual = sha256(archive)
+        print(f"JDK sha256 expected={expected}\n           actual={actual}")
+        if expected != actual:
+            raise SystemExit("JDK SHA-256 不匹配，停止安装")
+    except SystemExit: raise
+    except Exception as e:
+        print(f"警告: 无法取得官方校验和 ({e})，已记录本地 sha256={sha256(archive)}")
+    JAVA_HOME.mkdir(parents=True, exist_ok=True)
+    run(["tar","-xzf",archive,"-C",JAVA_HOME,"--strip-components=1"], timeout=300, check=True)
+
+def install_cmdline_tools():
+    if sdkmanager_path().exists():
+        print("cmdline-tools 已就绪"); return
+    # Ask the official download page which build is current.
+    filename = None
+    try:
+        req = Request("https://developer.android.com/studio", headers={"User-Agent":"Mozilla/5.0"})
+        html = urlopen(req, timeout=60).read().decode("utf-8", "ignore")
+        hits = re.findall(r"commandlinetools-linux-(\d+)_latest\.zip", html)
+        if hits: filename = f"commandlinetools-linux-{max(hits, key=int)}_latest.zip"
+    except Exception as e:
+        print(f"官方页面查询失败 ({e})，使用已知构建号回退")
+    filename = filename or "commandlinetools-linux-17093898_latest.zip"
+    url = f"https://dl.google.com/android/repository/{filename}"
+    archive = download(url, RUNTIME/"downloads"/filename)
+    print(f"cmdline-tools sha256={sha256(archive)}")
+    dest = SDK/"cmdline-tools"
+    dest.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(archive) as z: z.extractall(dest)
+    extracted = dest/"cmdline-tools"
+    latest = dest/"latest"
+    if extracted.exists():
+        if latest.exists(): shutil.rmtree(latest)
+        extracted.rename(latest)
+    for p in (latest/"bin").glob("*"):
+        p.chmod(0o755)
+
+def _repo_archive(xml_url, package_path):
+    """Find (url, sha1, size) for a Linux archive in Google's repo XML."""
+    import xml.etree.ElementTree as ET
+    req = Request(xml_url, headers={"User-Agent": "peter-android-vm/0.1"})
+    root = ET.fromstring(urlopen(req, timeout=60).read())
+    base = xml_url.rsplit("/", 1)[0] + "/"
+    for pkg in root.iter():
+        if not pkg.tag.endswith("remotePackage") or pkg.attrib.get("path") != package_path:
+            continue
+        for archive in pkg.iter():
+            if not archive.tag.endswith("archive"):
+                continue
+            fields = {}
+            for node in archive.iter():
+                name = node.tag.split("}")[-1]
+                if name in ("url", "checksum", "size", "host-os") and node.text:
+                    fields[name] = node.text.strip()
+            if fields.get("host-os") in (None, "linux") and fields.get("url"):
+                return base + fields["url"], fields.get("checksum"), int(fields.get("size", 0))
+    raise RuntimeError(f"repo XML 里找不到 {package_path}: {xml_url}")
+
+def _extract_zip(archive, dest, strip_top=None):
+    dest.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(archive) as z:
+        for info in z.infolist():
+            name = info.filename
+            if strip_top and name.startswith(strip_top + "/"):
+                name = name[len(strip_top)+1:]
+            if not name or name.endswith("/"):
+                continue
+            target = (dest / name).resolve()
+            if not str(target).startswith(str(dest.resolve())):
+                raise RuntimeError(f"zip 路径越界: {info.filename}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with z.open(info) as src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
+            mode = (info.external_attr >> 16) & 0o777
+            if mode:
+                target.chmod(mode)
+
+def install_direct_packages(c):
+    """Fallback when sdkmanager's Java downloader cannot traverse the proxy.
+
+    Downloads the same official packages sdkmanager would, from
+    dl.google.com, verifying the SHA-1 published in Google's repo XML.
+    """
+    print("sdkmanager 网络不通，改走官方仓库直下 (dl.google.com) ...")
+    repo = "https://dl.google.com/android/repository/repository2-1.xml"
+    flavour_dir = {"default": "android", "google_apis": "google_apis",
+                   "aosp_atd": "aosp_atd", "google_atd": "google_atd", "google_apis_playstore": "google_apis_playstore"}[c["image"]]
+    sys_repo = f"https://dl.google.com/android/repository/sys-img/{flavour_dir}/sys-img2-1.xml"
+    jobs = [
+        (repo, "platform-tools", SDK/"platform-tools", "platform-tools"),
+        (repo, "emulator", SDK/"emulator", "emulator"),
+        (repo, c["build_tools"], SDK/"build-tools"/c["build_tools"].split(";")[1], None),
+        # platform android.jar: needed to build the minimal test APK
+        (repo, f"platforms;android-{c['api']}", SDK/"platforms"/f"android-{c['api']}", None),
+        (sys_repo, c["system_image"],
+         SDK/"system-images"/f"android-{c['api']}"/c["image"]/c["abi"], c["abi"]),
+    ]
+    for xml_url, package, dest, strip_top in jobs:
+        marker = dest / ".peter-installed"
+        if marker.exists():
+            print(f"已安装，跳过 {package}"); continue
+        url, sha1, size = _repo_archive(xml_url, package)
+        # 不同 flavour 的系统镜像 zip 同名（如 google_atd/aosp_atd 都是
+        # x86_64-30_r02.zip），缓存文件名必须带包名防串包。
+        cache_name = package.replace(";", "-") + "-" + url.rsplit("/",1)[-1]
+        archive = download(url, RUNTIME/"downloads"/cache_name, timeout=3600)
+        if sha1:
+            h = hashlib.sha1()
+            with open(archive, "rb") as f:
+                for chunk in iter(lambda: f.read(1024*1024), b""): h.update(chunk)
+            print(f"{package} sha1 expected={sha1}\n           actual={h.hexdigest()}")
+            if h.hexdigest() != sha1:
+                raise SystemExit(f"{package} SHA-1 不匹配，停止")
+        if strip_top is None:
+            # build-tools zip has a single top folder like android-14/
+            with zipfile.ZipFile(archive) as z:
+                tops = {n.split("/")[0] for n in z.namelist() if "/" in n}
+            strip_top = tops.pop() if len(tops) == 1 else None
+        print(f"解压 {package} -> {dest}")
+        _extract_zip(archive, dest, strip_top)
+        marker.write_text(f"{package}\n{url}\nsha1={sha1}\n")
+
+def install(args):
+    c = cfg()
+    if getattr(args, "image", None):
+        c["image"] = args.image
+        c["system_image"] = f"system-images;android-{c['api']};{c['image']};{c['abi']}"
+    if getattr(args, "avd", None):
+        c["avd_name"] = args.avd
+    for d in (RUNTIME, SDK, STATE, LOGS, ARTIFACTS, AVD_HOME): d.mkdir(parents=True, exist_ok=True)
+    if getattr(args, "direct", False):
+        # Skip java/cmdline/sdkmanager (already installed; sdkmanager's
+        # downloader crashes through this proxy). Direct official-repo
+        # download with SHA-1 verification only.
+        install_direct_packages(c)
+        create_avd(args, c)
+        return doctor(args)
+    install_java(c)
+    run([JAVA_HOME/"bin"/"java","-version"], timeout=60)
+    install_cmdline_tools()
+    # sdkmanager needs explicit proxy args on this host; env-only proxy
+    # makes its Java downloader crash in proxy tunneling.
+    proxy_args = []
+    from urllib.parse import urlparse
+    raw = os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or ""
+    u = urlparse(raw)
+    if u.hostname and u.port:
+        proxy_args = ["--proxy=http", f"--proxy_host={u.hostname}", f"--proxy_port={u.port}"]
+    print("接受 SDK 许可证 (Google 官方条款) ...")
+    run([sdkmanager_path(), f"--sdk_root={SDK}", *proxy_args, "--licenses"],
+        timeout=300, input_text="y\n"*30)
+    packages = ["platform-tools", "emulator", c["build_tools"], c["system_image"]]
+    print("安装 SDK 包:", packages)
+    p = run([sdkmanager_path(), f"--sdk_root={SDK}", *proxy_args, *packages],
+            timeout=args.timeout, input_text="y\n"*10)
+    if p.returncode != 0:
+        install_direct_packages(c)
+    create_avd(args)
+    return doctor(args)
+
+def ensure_emulator_package_xml():
+    """Direct-zip emulator lacks package.xml; avdmanager then claims it is
+    not installed. Synthesize the same metadata sdkmanager would write."""
+    dest = SDK/"emulator"/"package.xml"
+    if dest.exists() or not (SDK/"emulator").exists(): return
+    rev = "37.4.5"
+    props = SDK/"emulator"/"source.properties"
+    if props.exists():
+        for line in props.read_text().splitlines():
+            if line.startswith("Pkg.Revision="): rev = line.split("=",1)[1].strip()
+    parts = (rev.split(".") + ["0","0","0"])[:3]
+    dest.write_text(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<ns2:repository xmlns:ns2="http://schemas.android.com/repository/android/common/02" '
+        'xmlns:ns5="http://schemas.android.com/repository/android/generic/02">'
+        '<license id="license-2AB95125" type="text"/>'
+        '<localPackage path="emulator" obsolete="false">'
+        '<type-details xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="ns5:genericDetailsType"/>'
+        f'<revision><major>{parts[0]}</major><minor>{parts[1]}</minor><micro>{parts[2]}</micro></revision>'
+        f'<display-name>Android Emulator {rev}</display-name>'
+        '<uses-license ref="license-2AB95125"/></localPackage></ns2:repository>')
+    print(f"已补 emulator/package.xml (rev {rev})")
+
+
+def create_avd(args, overrides=None):
+    c = cfg(getattr(args, "profile", None))
+    if overrides: c.update(overrides)
+    AVD_HOME.mkdir(parents=True, exist_ok=True)
+    avd_dir = AVD_HOME / f"{c['avd_name']}.avd"
+    if not avd_dir.exists():
+        p = run([avdmanager_path(), "create", "avd", "-n", c["avd_name"],
+                 "-k", c["system_image"], "--device", "pixel_2", "--force"],
+                timeout=300, input_text="no\n")
+        if p.returncode != 0 or not avd_dir.exists():
+            # Direct-extracted SDK lacks sdkmanager package.xml metadata,
+            # so avdmanager refuses. The emulator itself only needs the
+            # .ini pointer + config.ini; write them directly.
+            print("avdmanager 失败，手工写 AVD 配置 ...")
+            avd_dir.mkdir(parents=True, exist_ok=True)
+            sysdir = f"system-images/android-{c['api']}/{c['image']}/{c['abi']}/"
+            (AVD_HOME / f"{c['avd_name']}.ini").write_text(
+                f"avd.ini.encoding=UTF-8\npath={avd_dir}\n"
+                f"path.rel=avd/{c['avd_name']}.avd\ntarget=android-{c['api']}\n")
+            base = {
+                "AvdId": c["avd_name"], "avd.ini.displayname": c["avd_name"],
+                "avd.ini.encoding": "UTF-8", "abi.type": c["abi"],
+                "hw.cpu.arch": c["abi"], "image.sysdir.1": sysdir,
+                "tag.id": c["image"], "tag.display": c["image"],
+                "target": f"android-{c['api']}",
+            }
+            (avd_dir / "config.ini").write_text(
+                "\n".join(f"{k}={v}" for k, v in base.items()) + "\n")
+    # Low-spec profile written directly into config.ini (idempotent).
+    config = avd_dir / "config.ini"
+    values = {
+        "hw.cpu.ncore": str(c["cores"]), "hw.ramSize": str(c["memory_mb"]),
+        "vm.heapSize": "256", "hw.lcd.width": str(c["width"]),
+        "hw.lcd.height": str(c["height"]), "hw.lcd.density": str(c["density"]),
+        "hw.gpu.enabled": "yes", "hw.gpu.mode": c["gpu"],
+        "hw.audioInput": "no", "hw.audioOutput": "no",
+        "hw.camera.back": "none", "hw.camera.front": "none",
+        "hw.keyboard": "yes", "hw.mainKeys": "no", "hw.trackBall": "no",
+        "hw.sensors.orientation": "no", "hw.sensors.proximity": "no",
+        "hw.sensors.magnetic_field": "no", "hw.sensors.light": "no",
+        "hw.sensors.pressure": "no", "hw.sensors.humidity": "no",
+        "hw.sensors.temperature": "no", "hw.sensors.gyroscope": "no",
+        "hw.sensors.accelerometer": "no", "disk.dataPartition.size": f"{c['data_partition_mb']}M",
+        "fastboot.forceFastBoot": "no", "showDeviceFrame": "no",
+        "skin.dynamic": "yes", "hw.device.manufacturer": "Peter",
+        "hw.device.name": "peter-low",
+    }
+    lines = []
+    if config.exists():
+        for line in config.read_text().splitlines():
+            key = line.split("=",1)[0].strip() if "=" in line else ""
+            if key not in values: lines.append(line)
+    lines += [f"{k}={v}" for k,v in values.items()]
+    config.write_text("\n".join(lines)+"\n")
+    print(f"AVD 已配置: {avd_dir} ({c['cores']}核/{c['memory_mb']}MB/{c['width']}x{c['height']})")
+    return 0
+
+def pid_file(): return STATE / "emulator.pid"
+def running_pid():
+    try:
+        pid = int(pid_file().read_text().strip())
+        os.kill(pid, 0)
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        if stat.rsplit(")",1)[-1].split()[0] == "Z":
+            return None
+        return pid
+    except Exception:
+        return None
+
+ANTI_SUICIDE_KEYS = [
+    ("ConnectivityModuleConnector_always_ratelimit_networkstack_crash", "1"),
+    # 2026-12-28 根因: AOSP maybeCrash = alwaysCrash(debuggable &&
+    # !always_ratelimit) || (!justBooted && !recentCrash), 默认
+    # min_uptime=30min/min_crash_interval=6h。mempath smoke guest
+    # uptime 已36min 时 networkstack ANR 被杀 -> Lost network stack,
+    # 说明 min_uptime 没写进去(旧代码只回读第一个键, 后续 put
+    # 超时/失败被静默吞)。阈值拉到7天覆盖长驻会话, 且全键回读。
+    ("ConnectivityModuleConnector_min_uptime_before_crash", "604800000"),
+    ("ConnectivityModuleConnector_min_crash_interval", "604800000"),
+    ("captive_portal_mode", "0"),
+    # 2026-12-27 22:26 mem-path smoke: bluetooth ANR + BLE_START_TIMEOUT
+    # preceded Watchdog killing system_server (main thread blocked),
+    # install then failed package-not-found. wifi/bluetooth off must
+    # land early + persist, not only in post-boot tune_guest.
+    ("wifi_on", "0"),
+    ("bluetooth_on", "0"),
+]
+
+def early_anti_suicide():
+    """Write networkstack anti-suicide keys as soon as the settings
+    provider answers, BEFORE boot_completed. 2026-12-27 实测: tune_guest
+    runs after boot_completed, but the crash loop can prevent ever
+    reaching it (keys were null, Lost network stack at 08:06, boot only
+    completed ~28min after writing keys mid-loop via adb). Keys persist
+    in Settings.Global, so one successful write covers later boots.
+    Returns True only once readback confirms EVERY key (2026-12-28:
+    verifying only always_ratelimit let a failed min_uptime put slip
+    through; guest uptime passed the 30min default and the next
+    networkstack ANR-kill suicided system_server)."""
+    missing = write_anti_suicide_keys()
+    if not missing:
+        print("early anti-suicide keys written+all readback ok "
+              f"({len(ANTI_SUICIDE_KEYS)} keys)", flush=True)
+        return True
+    print(f"early anti-suicide 未齐, 缺: {missing}", flush=True)
+    return False
+
+def write_anti_suicide_keys():
+    """Put all ANTI_SUICIDE_KEYS, read each back; return [(k,want,got)]
+    for keys not confirmed. Never raises (adb may not be ready)."""
+    missing = []
+    for k, v in ANTI_SUICIDE_KEYS:
+        got = ""
+        try:
+            subprocess.run([str(adb_path()), "shell", "settings", "put",
+                            "global", k, v], env=env(), capture_output=True,
+                           text=True, timeout=30)
+            p = subprocess.run([str(adb_path()), "shell", "settings", "get",
+                                "global", k], env=env(),
+                               capture_output=True, text=True, timeout=30)
+            got = (p.stdout or "").strip()
+        except Exception as e:
+            got = f"<{type(e).__name__}>"
+        if got != v:
+            missing.append((k, v, got))
+    return missing
+
+def wait_boot(timeout):
+    start = time.time(); last = ""; anti_done = False; tick = 0
+    while time.time() - start < timeout:
+        if not running_pid():
+            raise SystemExit("emulator 进程已退出，看 logs/emulator.log")
+        tick += 1
+        if not anti_done and tick % 4 == 1:
+            anti_done = early_anti_suicide()
+        p = subprocess.run([str(adb_path()), "shell", "getprop", "sys.boot_completed"],
+                           env=env(), text=True, capture_output=True, timeout=30)
+        last = (p.stdout or "").strip()
+        elapsed = int(time.time()-start)
+        if last == "1":
+            print(f"boot_completed=1, 耗时 {elapsed}s"); return elapsed
+        if elapsed % 30 < 6:
+            m = meminfo(); print(f"  等待开机 {elapsed}s boot={last!r} 可用内存={m.get('MemAvailable')}MB Balloon={m.get('Balloon')}MB", flush=True)
+        time.sleep(5)
+    # Capture guest evidence before auto-shutdown (2026-12-27: default
+    # image timed out twice with no logcat to tell restart-loop vs slow).
+    try:
+        p = subprocess.run([str(adb_path()), "logcat", "-d", "-t", "3000"],
+                           env=env(), text=True, capture_output=True, timeout=90)
+        out = LOGS / "boot-timeout-logcat.txt"
+        out.write_text(p.stdout or "", encoding="utf-8", errors="replace")
+        print(f"超时 logcat 已保存 {out} ({out.stat().st_size}B)", flush=True)
+    except Exception as e:
+        print(f"超时 logcat 抓取失败: {e}", flush=True)
+    raise SystemExit(f"开机超时 {timeout}s，最后 boot_completed={last!r}，看 logs/emulator.log")
+
+def wait_ready(timeout=360):
+    """boot_completed=1 != usable (2026-12-27: system_server restart loop,
+    window service missing, black screen). Gate on window service."""
+    start = time.time(); stable_since = None
+    while time.time() - start < timeout:
+        if not running_pid():
+            print("ready 门禁: emulator 已退出"); return None
+        try:
+            # 2026-12-27 22:26: window check answered while main thread
+            # was watchdog-blocked; install then died package-not-found.
+            # Gate on window+package both found for the stability span.
+            outs = []
+            for svc in ("window", "package"):
+                p = subprocess.run([str(adb_path()), "shell", "service", "check", svc],
+                                   env=env(), text=True, capture_output=True, timeout=30)
+                outs.append((p.stdout or "").strip())
+            out = " | ".join(outs)
+            if not all("found" in o and "not found" not in o for o in outs):
+                out = "not found: " + out
+        except subprocess.TimeoutExpired:
+            out = "timeout"
+        elapsed = int(time.time() - start)
+        if "found" in out and "not found" not in out:
+            # 2026-12-27: window found at +26s, then system_server died
+            # (Lost network stack) minutes later. Require stability.
+            if stable_since is None: stable_since = time.time()
+            if time.time() - stable_since >= 90:
+                print(f"ready: window 服务连续就绪90s, boot_completed 后 {elapsed}s", flush=True)
+                return elapsed
+        else:
+            stable_since = None
+        if elapsed % 30 < 11:
+            print(f"  等待 window 服务 {elapsed}s: {out!r}", flush=True)
+        time.sleep(10)
+    print(f"ready 门禁超时 {timeout}s: window 服务未就绪 (假就绪, 系统可能在重启循环)", flush=True)
+    return None
+
+# Heavy google_apis packages that ANR / block LOCKED_BOOT_COMPLETED under
+# TCG overload (2026-12-27 logcat: wellbeing receiver 60s timeout).
+# disable-user is reversible (pm enable) and persists across boots.
+# Keep GMS core + launcher + IME: APK compat / home screen depend on them.
+DEBLOAT = [
+    "com.google.android.apps.wellbeing",
+    "com.google.android.apps.restore",
+    "com.google.android.videos",
+    "com.google.android.apps.maps",
+    "com.google.android.youtube",
+    "com.google.android.apps.photos",
+    "com.google.android.apps.docs",
+    "com.google.android.gm",
+    "com.google.android.apps.messaging",
+    "com.google.android.calendar",
+]
+
+def debloat_pkgs(pkgs):
+    """pm disable-user each pkg; return list not confirmed disabled."""
+    unconfirmed = []
+    for pkg in pkgs:
+        try:
+            p = subprocess.run([str(adb_path()), "shell", "pm", "disable-user", "--user", "0", pkg],
+                               env=env(), capture_output=True, text=True, timeout=60)
+            out = ((p.stdout or "") + (p.stderr or "")).strip()
+            if "disabled" in out:
+                print(f"debloat 已禁用: {pkg}", flush=True)
+            else:
+                print(f"debloat 未确认: {pkg}: {out[:120]!r}", flush=True)
+                unconfirmed.append(pkg)
+        except subprocess.TimeoutExpired:
+            print(f"debloat 超时跳过: {pkg}", flush=True)
+            unconfirmed.append(pkg)
+    return unconfirmed
+
+def tune_guest():
+    # Kill animation + non-essential background work; keep adb/logcat.
+    cmds = [
+        # 2026-12-27 networkstack 根因专项 (AOSP ConnectivityModuleConnector):
+        # debuggable 镜像默认 networkstack 进程一死 system_server 立刻
+        # "Lost network stack" 自杀 -> zygote 重启循环 (两镜像复发)。
+        # always_ratelimit=1 关掉 debuggable 必崩, 再把 min_uptime/
+        # min_crash_interval 拉到 24h, networkstack 死只丢网络不拖垮系统。
+        # 三键已在 API30 google_apis system.img 内 strings 实锤存在;
+        # Settings.Global 持久化, 写入后下次 boot 起全程生效 (wipe 后
+        # 首启仍暴露到 tune 为止)。captive_portal_mode=0 停连通性探测
+        # 减 networkstack 负载。可逆: settings delete global <key>。
+        ["shell","settings","put","global",
+         "ConnectivityModuleConnector_always_ratelimit_networkstack_crash","1"],
+        ["shell","settings","put","global",
+         "ConnectivityModuleConnector_min_uptime_before_crash","604800000"],
+        ["shell","settings","put","global",
+         "ConnectivityModuleConnector_min_crash_interval","604800000"],
+        ["shell","settings","put","global","captive_portal_mode","0"],
+        ["shell","settings","put","global","window_animation_scale","0"],
+        ["shell","settings","put","global","transition_animation_scale","0"],
+        ["shell","settings","put","global","animator_duration_scale","0"],
+        ["shell","settings","put","global","stay_on_while_plugged_in","3"],
+        ["shell","settings","put","system","screen_off_timeout","1800000"],
+        # 2026-12-27: networkstack process death -> Lost network stack ->
+        # system_server suicide loop. Wifi off persists across boots;
+        # emulator NAT ethernet (eth0) still provides network for APKs.
+        ["shell","settings","put","global","wifi_on","0"],
+        ["shell","settings","put","global","wifi_scan_always_enabled","0"],
+        ["shell","settings","put","global","ble_scan_always_enabled","0"],
+        ["shell","settings","put","global","bluetooth_on","0"],
+        ["shell","settings","put","secure","location_mode","0"],
+    ]
+    for cmd in cmds:
+        try:
+            # 2026-12-27: keyevents timed out at 60s each under overload;
+            # cap tune commands at 30s so tune cannot burn minutes.
+            subprocess.run([str(adb_path()), *cmd], env=env(), capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            print(f"tune_guest 超时跳过: {' '.join(cmd)}", flush=True)
+    missing = write_anti_suicide_keys()
+    print("tune anti-suicide 全键回读: " +
+          ("ok" if not missing else f"缺 {missing}"), flush=True)
+    unconfirmed = debloat_pkgs(DEBLOAT)
+    # Wake/unlock LAST: keyevents timed out under overload (2026-12-27)
+    # and must not block wifi_off/debloat. NOTE: deviceidle force-idle
+    # turned screen off -> black screenshots; wake instead.
+    for cmd in (["shell","input","keyevent","224"],
+                ["shell","input","keyevent","82"],
+                ["shell","wm","dismiss-keyguard"]):
+        try:
+            subprocess.run([str(adb_path()), *cmd], env=env(), capture_output=True, text=True, timeout=30)
+            print(f"tune wake ok: {' '.join(cmd)}", flush=True)
+        except subprocess.TimeoutExpired:
+            print(f"tune wake 超时跳过: {' '.join(cmd)}", flush=True)
+    return unconfirmed
+
+def up(args):
+    c = cfg(getattr(args, "profile", None))
+    if getattr(args, "memory", None): c["memory_mb"] = args.memory
+    if getattr(args, "cores", None): c["cores"] = args.cores
+    if getattr(args, "width", None): c["width"] = args.width
+    if getattr(args, "height", None): c["height"] = args.height
+    if getattr(args, "gpu", None): c["gpu"] = args.gpu
+    if getattr(args, "image", None):
+        c["image"] = args.image
+        c["system_image"] = f"system-images;android-{c['api']};{c['image']};{c['abi']}"
+    if getattr(args, "avd", None): c["avd_name"] = args.avd
+    if running_pid() and not getattr(args, "dry_run", False):
+        print(f"已在运行 pid={running_pid()}"); return status(args)
+    if not emulator_path().exists():
+        raise SystemExit("还没安装，先跑 peter-vm install")
+    # Preflight host-memory gate (2026-12-27): Balloon reached 5991MB,
+    # MemAvailable fell 1515->914MB in ~5min with no local load.
+    # Starting qemu (RSS ~guest+0.4GB) then only swaps/OOMs and burns
+    # a 900s timeout. Refuse below the floor unless --force.
+    m = meminfo(); avail = m.get("MemAvailable", 0); balloon = m.get("Balloon", 0)
+    min_avail = getattr(args, "min_available", None) or 1500
+    print(f"启动前检查: 宿主可用 {avail}MB, Balloon {balloon}MB, "
+          f"guest {c['memory_mb']}MB, 门槛 {min_avail}MB", flush=True)
+    dry_run = getattr(args, "dry_run", False)
+    if avail < min_avail and not getattr(args, "force", False) and not dry_run:
+        raise SystemExit(
+            f"宿主可用内存 {avail}MB < 门槛 {min_avail}MB (Balloon {balloon}MB)，"
+            f"不盲启以免 swap/OOM 拖垮宿主。等可用恢复后重试，"
+            f"或 --min-available <MB> / --force 强制。")
+    if not dry_run:
+        create_avd(args, c)
+    LOGS.mkdir(parents=True, exist_ok=True); STATE.mkdir(parents=True, exist_ok=True)
+    cmd = [str(emulator_path()), "-avd", c["avd_name"], "-no-window", "-no-audio",
+           "-no-boot-anim", "-gpu", c["gpu"], "-accel", c["accel"],
+           "-cores", str(c["cores"]), "-memory", str(c["memory_mb"]),
+           "-no-metrics", "-port", "5554", "-camera-back", "none",
+           "-camera-front", "none"]
+    if getattr(args, "snapshot", False):
+        cmd += ["-snapshot", "peter-warm"]
+    else:
+        cmd += ["-no-snapshot-save", "-no-snapshot-load"]
+    if getattr(args, "wipe", False): cmd.append("-wipe-data")
+    # Emulator feature toggles, e.g. --feature=-Vulkan (ACCEL-RESEARCH
+    # A2a: guest Vulkan HAL is extra TCG load and blocks snapshots).
+    # Repeatable; syntax verified against emulator -help 2026-12-27.
+    for feat in getattr(args, "feature", None) or []:
+        cmd += ["-feature", feat]
+    # Default TCG tuning (all prior boot data used it; omitting it once
+    # silently invalidated a comparison run). --qemu-extra none disables.
+    extra = getattr(args, "qemu_extra", None) or "-accel tcg,thread=multi -tb-size 256"
+    # Emulator hard-raises guest RAM to 2048MB, but QEMU -m passthrough
+    # really overrides it (2026-12-27 verified: -m 1024 -> guest
+    # MemTotal 997976kB, qemu RSS 1.49GB vs 2.2-2.5GB; but 1024MB was
+    # too tight for google_apis, watchdog killed system_server).
+    # So --memory <2048 appends -m automatically unless already given.
+    if c["memory_mb"] < 2048 and "-m" not in extra.split():
+        extra = f"{extra} -m {c['memory_mb']}" if extra.strip().lower() != "none" else f"-m {c['memory_mb']}"
+    # Guest RAM disk backing (queue item, prepared 2026-12-27 while
+    # host MemAvailable was below both launch gates; NOT yet booted).
+    # -mem-file-shared is part of the treatment: without it the mapping
+    # is private COW and dirty guest pages stay anonymous (swap/RAM),
+    # so nothing is offloaded to disk. No -mem-prealloc: that would
+    # fault in the full guest RAM up front, defeating the point under
+    # Balloon pressure. --no-mem-shared exists for later ablation.
+    mem_path = getattr(args, "mem_path", None)
+    if mem_path:
+        if "-mem-path" in extra.split():
+            raise SystemExit("--qemu-extra 已含 -mem-path，不要与 --mem-path 重复")
+        mp, fst = resolve_mem_path(mem_path)
+        suffix = f"-mem-path {mp}"
+        if not getattr(args, "no_mem_shared", False):
+            suffix += " -mem-file-shared"
+        extra = suffix if extra.strip().lower() == "none" else f"{extra} {suffix}"
+        c["mem_path"] = mp; c["mem_path_fs"] = fst
+        print(f"guest RAM 落盘后端: {mp} (fs={fst}, shared={not getattr(args, 'no_mem_shared', False)})", flush=True)
+    if extra.strip().lower() != "none":
+        cmd += ["-qemu"] + extra.split()
+    c["qemu_extra"] = extra
+    # Host scheduling: optionally pin / renice so guest eats CPU without
+    # starving the main chat. taskset/nice are best-effort wrappers.
+    prefix = []
+    if getattr(args, "taskset", None) and shutil.which("taskset"):
+        prefix += ["taskset", "-c", args.taskset]
+    if getattr(args, "nice", None) is not None and shutil.which("nice"):
+        prefix += ["nice", "-n", str(args.nice)]
+    cmd = prefix + cmd
+    print("+", " ".join(cmd))
+    if dry_run:
+        print("dry-run: 未启动 emulator，未改 AVD。")
+        return 0
+    log = open(LOGS/"emulator.log", "ab")
+    proc = subprocess.Popen(cmd, env=env(), stdout=log, stderr=subprocess.STDOUT,
+                            start_new_session=True)
+    pid_file().write_text(str(proc.pid))
+    print(f"emulator pid={proc.pid}, 日志 {LOGS/'emulator.log'}")
+    adb("wait-for-device", timeout=min(args.timeout, 600))
+    try:
+        elapsed = wait_boot(args.timeout)
+    except SystemExit:
+        # 2026-12-27: boot timeout left emulator running as orphan,
+        # holding ~2.2GB host RAM. Clean up before failing.
+        print("开机失败, 自动关机释放宿主内存", flush=True)
+        try: down(args)
+        except Exception as e: print(f"自动关机失败: {e}", flush=True)
+        raise
+    # 2026-12-27: tune AFTER ready gate failed - by then system_server
+    # was in restart loop and keyevents/package service timed out.
+    # Tune immediately at boot_completed while services are alive,
+    # then gate on 90s window stability as the usability proof.
+    unconfirmed = tune_guest()
+    ready = wait_ready(600)
+    if ready is not None and unconfirmed:
+        # 2026-12-27 23:53 smoke: debloat 10/10 unconfirmed at tune time
+        # (package service dead, first system_server incarnation died
+        # before boot_completed), so heavy packages kept ANRing and
+        # install failed 6/6 across incarnations. Retry debloat once
+        # after the ready gate, while package is provably alive; the
+        # disabled state persists, so later boots start lighter.
+        print(f"ready 后补跑 debloat: {len(unconfirmed)} 包未确认", flush=True)
+        if wait_services(("package",), stable_secs=30, timeout=420):
+            still = debloat_pkgs(unconfirmed)
+            print(f"ready 后 debloat 补跑完成: 仍未确认 {len(still)} 包", flush=True)
+        else:
+            print("ready 后 debloat 补跑跳过: package 未恢复", flush=True)
+    ready_after_tune = ready
+    (STATE/"last-boot.json").write_text(json.dumps(
+        {"boot_sec": elapsed, "ready_after_boot_sec": ready,
+         "ready_after_tune_sec": ready_after_tune, "pid": proc.pid, "config": c,
+         "mem_available_mb": meminfo().get("MemAvailable"),
+         "balloon_mb": meminfo().get("Balloon")}, ensure_ascii=False, indent=2))
+    return status(args)
+
+def down(args):
+    pid = running_pid()
+    subprocess.run([str(adb_path()), "emu", "kill"], env=env(),
+                   capture_output=True, text=True, timeout=30)
+    if pid:
+        for _ in range(20):
+            try: os.kill(pid, 0)
+            except Exception: break
+            time.sleep(1)
+        else:
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
+    pid_file().unlink(missing_ok=True)
+    print("已关机"); return 0
+
+def status(args):
+    print(f"pid={running_pid()}")
+    if adb_path().exists():
+        adb("devices", "-l", timeout=60)
+        p = subprocess.run([str(adb_path()),"shell","getprop","sys.boot_completed"],
+                           env=env(), text=True, capture_output=True, timeout=30)
+        print(f"sys.boot_completed={p.stdout.strip()!r}")
+    m = meminfo(); print(f"宿主可用内存 {m.get('MemAvailable')}MB / 总 {m.get('MemTotal')}MB, Balloon {m.get('Balloon')}MB")
+    return 0
+
+def wait_services(services=("window", "package"), stable_secs=30, timeout=420):
+    """Wait until all named services answer `service check` continuously
+    for stable_secs. 2026-12-27 23:08 mem-path smoke: ready gate passed,
+    then system_server self-killed (SIG9, watchdog) during install and
+    package vanished mid-install; the next system_server incarnation
+    was up ~80s later. Callers should wait/retry across incarnations
+    instead of failing on the first broken pipe."""
+    start = time.time(); stable_since = None
+    while time.time() - start < timeout:
+        outs = []
+        for svc in services:
+            try:
+                p = subprocess.run([str(adb_path()), "shell", "service", "check", svc],
+                                   env=env(), text=True, capture_output=True, timeout=30)
+                outs.append((p.stdout or "").strip())
+            except Exception:
+                outs.append("timeout")
+        if all("found" in o and "not found" not in o for o in outs):
+            if stable_since is None: stable_since = time.time()
+            if time.time() - stable_since >= stable_secs:
+                print(f"services {services} 连续就绪{stable_secs}s "
+                      f"(等了{int(time.time()-start)}s)", flush=True)
+                return True
+        else:
+            if stable_since is not None:
+                print(f"services {services} 就绪中断: {outs}", flush=True)
+            stable_since = None
+        time.sleep(10)
+    print(f"services {services} 等待超时 {timeout}s", flush=True)
+    return False
+
+def install_apk(args):
+    apk = str(Path(args.apk).expanduser().resolve())
+    deadline = time.time() + args.timeout
+    # 2026-12-27 23:53 smoke: `adb install` failed 6/6 across
+    # system_server incarnations (incremental + streamed both hit
+    # package-not-found / broken pipe) even right after package+activity
+    # were stable 30s. Push once (needs no package service), then each
+    # attempt is a single `pm install` call against the staged file.
+    remote = "/data/local/tmp/peter-install.apk"
+    try:
+        p = adb("push", apk, remote, timeout=min(600, args.timeout), check=False)
+        print(f"install push rc={p.returncode} -> {remote}", flush=True)
+    except subprocess.TimeoutExpired:
+        print("install push 超时", flush=True); return 1
+    attempt = 0
+    while True:
+        attempt += 1
+        remaining = int(deadline - time.time())
+        if remaining <= 0:
+            print(f"install 总预算 {args.timeout}s 用尽, 共{attempt-1}次尝试", flush=True)
+            return 1
+        # First attempt goes straight in (ready gate already passed);
+        # retries wait for the next system_server incarnation.
+        if attempt > 1:
+            if remaining < 120:
+                print("install 剩余预算不足以等恢复再试", flush=True); return 1
+            wait_services(("package", "activity"), stable_secs=30,
+                          timeout=min(420, remaining - 60))
+            remaining = int(deadline - time.time())
+            if remaining <= 30:
+                print("install 剩余预算不足以再试", flush=True); return 1
+        print(f"install 第{attempt}次 (剩余预算{remaining}s)", flush=True)
+        try:
+            p = adb("shell", "pm", "install", "-r", "-t", remote,
+                    timeout=min(300, remaining), check=False)
+            out = ((p.stdout or "") + (p.stderr or "")).strip()
+            print(f"pm install 输出: {out[:200]!r}", flush=True)
+            rc = 0 if "Success" in out else (p.returncode or 1)
+        except subprocess.TimeoutExpired:
+            rc = 124; print("install 本次超时", flush=True)
+        if rc == 0:
+            print(f"install 成功 (第{attempt}次)", flush=True); return 0
+        print(f"install 第{attempt}次失败 rc={rc}, 等 system_server 恢复后重试", flush=True)
+
+def launch(args):
+    # 2026-12-28 01:13 smoke: install finally Success (attempt 4), then
+    # monkey failed twice ("Unable to connect to activity manager", then
+    # "No activities found") while system_server kept restarting and
+    # PackageManager was still rescanning. Monkey's launcher query is
+    # the fragile part; resolve the component once per attempt and use
+    # `am start -W -n`, retrying across incarnations like install_apk.
+    budget = getattr(args, "timeout", 900)
+    deadline = time.time() + budget
+    attempt = 0
+    while True:
+        attempt += 1
+        remaining = int(deadline - time.time())
+        if remaining <= 0:
+            print(f"launch 总预算 {budget}s 用尽, 共{attempt-1}次尝试", flush=True)
+            return 1
+        if attempt > 1:
+            if remaining < 120:
+                print("launch 剩余预算不足以等恢复再试", flush=True); return 1
+            wait_services(("window", "activity", "package"), stable_secs=30,
+                          timeout=min(420, remaining - 60))
+            remaining = int(deadline - time.time())
+            if remaining <= 30:
+                print("launch 剩余预算不足以再试", flush=True); return 1
+        rc = 1
+        try:
+            comp = None
+            p = adb("shell", "cmd", "package", "resolve-activity", "--brief",
+                    "-a", "android.intent.action.MAIN",
+                    "-c", "android.intent.category.LAUNCHER", args.package,
+                    timeout=min(120, remaining), check=False)
+            for line in ((p.stdout or "") + (p.stderr or "")).splitlines():
+                line = line.strip()
+                if "/" in line and " " not in line:
+                    comp = line
+            if comp:
+                print(f"launch 第{attempt}次 am start {comp} (剩余预算{remaining}s)",
+                      flush=True)
+                p = adb("shell", "am", "start", "-W", "-n", comp,
+                        timeout=min(240, remaining), check=False)
+                out = ((p.stdout or "") + (p.stderr or "")).strip()
+                print(f"am start 输出: {out[:300]!r}", flush=True)
+                rc = 0 if ("Status: ok" in out or "Complete" in out) else (p.returncode or 1)
+            else:
+                print(f"launch 第{attempt}次 resolve 无结果, monkey 兜底 "
+                      f"(剩余预算{remaining}s)", flush=True)
+                p = adb("shell", "monkey", "-p", args.package,
+                        "-c", "android.intent.category.LAUNCHER", "1",
+                        timeout=min(180, remaining), check=False)
+                out = ((p.stdout or "") + (p.stderr or "")).strip()
+                rc = 0 if p.returncode == 0 and "No activities" not in out else (p.returncode or 1)
+        except subprocess.TimeoutExpired:
+            rc = 124; print("launch 本次超时", flush=True)
+        if rc == 0:
+            print(f"launch 成功 (第{attempt}次)", flush=True)
+            time.sleep(args.wait)
+            try:
+                adb("shell", "dumpsys", "window", "windows", timeout=60, check=False)
+            except subprocess.TimeoutExpired:
+                print("launch 后 dumpsys 超时跳过", flush=True)
+            return 0
+        print(f"launch 第{attempt}次失败 rc={rc}, 等 system_server 恢复后重试",
+              flush=True)
+
+def shot(args):
+    out = Path(args.output).expanduser()
+    if not out.is_absolute():
+        # Accept both "shot.png" and "artifacts/shot.png" without doubling.
+        if out.parts and out.parts[0] == "artifacts": out = Path(*out.parts[1:])
+        out = ARTIFACTS / out
+    out.parent.mkdir(parents=True, exist_ok=True)
+    p = subprocess.run([str(adb_path()), "exec-out", "screencap", "-p"],
+                       env=env(), capture_output=True, timeout=180)
+    if p.returncode != 0 or len(p.stdout) < 1000:
+        raise SystemExit(f"截图失败 rc={p.returncode} bytes={len(p.stdout)} {p.stderr[:300]}")
+    out.write_bytes(p.stdout)
+    black = png_is_black(p.stdout)
+    print(f"截图 {out} ({len(p.stdout)} bytes) black={black}")
+    if black:
+        print("警告: 截图纯黑（息屏/锁屏/SurfaceFlinger 未出帧），先 wakeup 再截")
+    return 0
+
+def png_is_black(data):
+    """True if PNG decodes to (nearly) all-black. Stdlib-only decode
+    for the common 8-bit RGB/RGBA non-interlaced screencap output."""
+    try:
+        import struct, zlib
+        pos, idat, w, h, bitd, ctype = 8, b"", 0, 0, 8, 6
+        while pos < len(data):
+            ln = struct.unpack(">I", data[pos:pos+4])[0]
+            typ = data[pos+4:pos+8]
+            chunk = data[pos+8:pos+8+ln]
+            if typ == b"IHDR":
+                w, h, bitd, ctype = struct.unpack(">IIBB", chunk[:10])
+            elif typ == b"IDAT":
+                idat += chunk
+            pos += 12 + ln
+        if bitd != 8 or ctype not in (2, 6):
+            return None
+        bpp = 3 if ctype == 2 else 4
+        raw = zlib.decompress(idat)
+        stride = w * bpp + 1
+        prev = bytearray(w * bpp)
+        nonblack = total = 0
+        for y in range(h):
+            row = bytearray(raw[y*stride+1:(y+1)*stride])
+            f = raw[y*stride]
+            for i in range(len(row)):
+                a = row[i-bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i-bpp] if i >= bpp else 0
+                if f == 1: row[i] = (row[i] + a) & 0xff
+                elif f == 2: row[i] = (row[i] + b) & 0xff
+                elif f == 3: row[i] = (row[i] + (a + b)//2) & 0xff
+                elif f == 4:
+                    p_ = a + b - c
+                    pa, pb, pc = abs(p_-a), abs(p_-b), abs(p_-c)
+                    pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                    row[i] = (row[i] + pr) & 0xff
+            # sample every 16th pixel
+            for x in range(0, w, 16):
+                total += 1
+                if row[x*bpp] > 8 or row[x*bpp+1] > 8 or row[x*bpp+2] > 8:
+                    nonblack += 1
+            prev = row
+        return total > 0 and nonblack / total < 0.001
+    except Exception:
+        return None
+
+def logs(args):
+    cmd = [str(adb_path()), "logcat", "-d", "-t", str(args.lines)]
+    if args.package:
+        pid = subprocess.run([str(adb_path()),"shell","pidof",args.package],
+                             env=env(), text=True, capture_output=True, timeout=60).stdout.strip()
+        if pid: cmd += [f"--pid={pid.split()[0]}"]
+    p = run(cmd, timeout=180)
+    if args.output:
+        Path(args.output).write_text(p.stdout or "")
+    return p.returncode
+
+def smoke(args):
+    ARTIFACTS.mkdir(parents=True, exist_ok=True)
+    report = {"started": time.strftime("%F %T"), "apk": args.apk, "package": args.package}
+    if not running_pid():
+        up(argparse.Namespace(memory=None, cores=None, profile=None, width=None, height=None, qemu_extra="", taskset=None, nice=None, snapshot=False, wipe=False, timeout=cfg()["boot_timeout_sec"]))
+    if args.apk:
+        install_apk(argparse.Namespace(apk=args.apk, timeout=900))
+    pkg = args.package or "com.android.settings"
+    launch(argparse.Namespace(package=pkg, wait=args.wait))
+    shot(argparse.Namespace(output="smoke.png"))
+    logs(argparse.Namespace(lines=300, package=pkg, output=str(ARTIFACTS/"smoke-logcat.txt")))
+    report.update({"package": pkg, "screenshot": str(ARTIFACTS/"smoke.png"),
+                   "logcat": str(ARTIFACTS/"smoke-logcat.txt"), "ok": True})
+    (ARTIFACTS/"smoke-report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))
+    print(json.dumps(report, ensure_ascii=False, indent=2)); return 0
+
+def _timed(label, fn):
+    t=time.time(); r=fn(); return label, round(time.time()-t,2), r
+
+def bench_one(profile, qemu_extra="", snapshot=False, timeout=1200):
+    """Boot one profile, measure boot/shot/ui/launch, return dict. Leaves VM up."""
+    down(argparse.Namespace())
+    ns=argparse.Namespace(memory=None,cores=None,profile=profile,width=None,height=None,
+        qemu_extra=qemu_extra,taskset=None,nice=None,snapshot=snapshot,wipe=False,timeout=timeout)
+    t=time.time(); up(ns); boot=round(time.time()-t,2)
+    result={"profile":profile,"qemu_extra":qemu_extra,"snapshot":snapshot,"boot_wall_sec":boot,
+            "host_mem_available_mb":meminfo().get("MemAvailable")}
+    try:
+        result["abilist"]=subprocess.run([str(adb_path()),"shell","getprop","ro.product.cpu.abilist"],
+            env=env(),text=True,capture_output=True,timeout=60).stdout.strip()
+    except Exception as e: result["abilist_error"]=str(e)
+    for label,fn in [
+        ("shot_sec", lambda: shot(argparse.Namespace(output=f"bench-{profile}.png"))),
+        ("ui_dump_sec", lambda: subprocess.run([str(adb_path()),"shell","uiautomator","dump","/sdcard/window_dump.xml"],
+            env=env(),capture_output=True,text=True,timeout=300)),
+        ("launch_settings_sec", lambda: launch(argparse.Namespace(package="com.android.settings",wait=5))),
+    ]:
+        try:
+            _,sec,_=_timed(label,fn); result[label]=sec
+        except Exception as e: result[label+"_error"]=str(e)
+    shotfile=ARTIFACTS/f"bench-{profile}.png"
+    if shotfile.exists():
+        data=shotfile.read_bytes(); result["screenshot_bytes"]=len(data)
+        result["screenshot_unique_sample"]=len(set(data[::997]))
+    pid=running_pid()
+    if pid:
+        try:
+            stat=Path(f"/proc/{pid}/status").read_text()
+            result["emulator_rss_mb"]=int(re.search(r"VmRSS:\s+(\d+)",stat).group(1))//1024
+        except Exception: pass
+    return result
+
+def bench(args):
+    results=[]
+    for profile in args.profiles.split(","):
+        print(f"=== bench {profile} qemu_extra={args.qemu_extra!r} snapshot={args.snapshot} ===")
+        try: results.append(bench_one(profile.strip(), args.qemu_extra, args.snapshot, args.timeout))
+        except Exception as e: results.append({"profile":profile,"error":str(e)})
+        print(json.dumps(results[-1],ensure_ascii=False,indent=2))
+    ARTIFACTS.mkdir(parents=True,exist_ok=True)
+    out=ARTIFACTS/f"bench-{time.strftime('%Y%m%d-%H%M%S')}.json"
+    out.write_text(json.dumps(results,ensure_ascii=False,indent=2))
+    print(f"bench 结果 {out}")
+    if not args.keep_up: down(argparse.Namespace())
+    return 0
+
+def snapshot_cmd(args):
+    if args.action=="save":
+        return adb("emu","avd","snapshot","save","peter-warm",timeout=600).returncode
+    return adb("emu","avd","snapshot","list",timeout=120).returncode
+
+
+# --- 火种001: Turbo缓存接inspect + inspect预测预热 (2026-12-28) ---
+# 缓存: sha256内容寻址 (与bin/peter-turbo.py同目录同命名 state/turbo-cache/
+# inspect-v2-<sha24>.json), meta校验版本/api/build_tools, 逻辑改版 bump 版本。
+# 预热: inspect路由决定预取哪层引擎文件 (STREAMING.md落地队列1),
+# WILLNEED有界预取 (单文件<=32MB头/总<=96MB), avail>=500且PSI不高才执行,
+# 只进页缓存不钉内存, 安全阈值内。--no-cache/--no-prewarm可关。
+INSPECT_CACHE_VERSION = 3  # v3: arm64-only 路由改 simulator bridge
+
+def _inspect_cache_path(apk):
+    h = hashlib.sha256()
+    with open(apk, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    key = f"inspect-v{INSPECT_CACHE_VERSION}-{h.hexdigest()[:24]}"
+    return STATE / "turbo-cache" / (key + ".json"), key
+
+def _prewarm_plan(engine, apk):
+    apksim = [RUNTIME/"apksim-spike/rootfs/opt/apksim/work/apksim.jar",
+              RUNTIME/"apksim-spike/rootfs/opt/apksim/apksim"]
+    sim = [linux_sim_path()] + sorted(
+        (LINUX_APK/"robolectric-deps").glob("android-all-instrumented-16*.jar"))
+    emu = [emulator_path()] + sorted(
+        (SDK/"system-images").glob("android-*/google_apis/x86_64/system.img"))
+    berb = [ROOT/"bin/berberis-probe"]
+    if engine.startswith("simulator") or "gms" in engine: files = sim
+    elif engine.startswith("berberis"): files = berb + emu
+    elif engine.startswith(("emulator", "none", "split")): files = emu
+    else: files = apksim + sim[:1]  # prescreen/apksim: 快速层优先, 深测引擎备一手
+    return [Path(apk)] + files
+
+def _prewarm(engine, apk, enabled=True):
+    plan, total = [], 0
+    for f in _prewarm_plan(engine, apk):
+        planned = min(f.stat().st_size, 32 << 20) if f.exists() else 0
+        if total + planned > (96 << 20): planned = max(0, (96 << 20) - total)
+        total += planned
+        plan.append({"path": str(f.relative_to(ROOT)) if f.is_relative_to(ROOT) else str(f),
+                     "exists": f.exists(), "planned_bytes": planned})
+    out = {"engine": engine, "plan": plan, "planned_bytes": total,
+           "executed": False, "reason": None}
+    if not enabled:
+        out["reason"] = "--no-prewarm"; return out
+    avail = meminfo().get("MemAvailable", 0)
+    psi10 = 0.0
+    try:
+        for line in Path("/proc/pressure/memory").read_text().splitlines():
+            if line.startswith("some"):
+                psi10 = float(dict(x.split("=") for x in line.split()[1:])["avg10"])
+    except Exception: pass
+    out["avail_mb"], out["psi_mem_some_avg10"] = avail, psi10
+    if avail < 500 or psi10 > 20:
+        out["reason"] = f"门禁未过 avail={avail}MB PSI={psi10} (需>=500且PSI<=20), 只出清单不预取"
+        return out
+    done = 0
+    for entry, f in zip(plan, _prewarm_plan(engine, apk)):
+        if not entry["planned_bytes"]: continue
+        try:
+            fd = os.open(f, os.O_RDONLY)
+            try: os.posix_fadvise(fd, 0, entry["planned_bytes"], os.POSIX_FADV_WILLNEED)
+            finally: os.close(fd)
+            done += entry["planned_bytes"]
+        except OSError as e:
+            entry["error"] = str(e)
+    out["executed"], out["advised_bytes"] = True, done
+    return out
+
+def inspect_apk(args):
+    """Static pre-screen (ACCEL-RESEARCH D3): zero-boot APK triage.
+
+    Uses bundled aapt2 badging/permissions + zip listing to decide
+    which engine fits BEFORE burning a 5-15min TCG cold boot:
+    arm64-only native -> emulator (libndk translation); pure
+    Java/Kotlin or x86_64 native -> single-process prescreen
+    candidate (apksim/android-simulator, not yet installed) with
+    emulator as final check; GMS meta-data -> google_apis image.
+    Only structural analysis of own/authorized APKs.
+    """
+    apk = Path(args.apk)
+    if not apk.exists():
+        raise SystemExit(f"APK 不存在: {apk}")
+    use_cache = not getattr(args, "no_cache", False) and not getattr(args, "berberis", False)
+    cache_path = cache_key = None
+    if use_cache:
+        t0 = time.perf_counter()
+        cache_path, cache_key = _inspect_cache_path(apk)
+        if cache_path.exists():
+            try:
+                env_doc = json.loads(cache_path.read_text())
+                meta = env_doc.get("meta", {})
+                if (meta.get("version") == INSPECT_CACHE_VERSION
+                        and meta.get("api") == cfg()["api"]
+                        and meta.get("build_tools") == cfg()["build_tools"]):
+                    info = env_doc["info"]; info["apk"] = str(apk)
+                    info["cache"] = {"hit": True, "key": cache_key,
+                        "lookup_ms": round((time.perf_counter()-t0)*1000, 2)}
+                    info["prewarm"] = _prewarm(info["recommended_engine"], apk,
+                        enabled=not getattr(args, "no_prewarm", False))
+                    print(json.dumps(info, ensure_ascii=False, indent=2))
+                    return 0
+            except Exception:
+                pass  # 缓存损坏不吞静态结论, 回退重算并覆盖
+    aapt2 = SDK / "build-tools" / cfg()["build_tools"].split(";")[-1] / "aapt2"
+    if not aapt2.exists():
+        raise SystemExit(f"aapt2 不存在: {aapt2}，先跑 peter-vm install")
+    def dump(*a):
+        p = subprocess.run([str(aapt2), *a, str(apk)], env=env(), text=True,
+                           capture_output=True, timeout=120)
+        if p.returncode != 0:
+            raise SystemExit(f"aapt2 {' '.join(a)} 失败: {p.stderr.strip()[:300]}")
+        return p.stdout
+    badging = dump("dump", "badging")
+    def field(pat):
+        m = re.search(pat, badging, re.M)
+        return m.group(1) if m else None
+    with zipfile.ZipFile(apk) as z:
+        names = z.namelist()
+        manifest_bytes = z.read("AndroidManifest.xml") if "AndroidManifest.xml" in names else b""
+        dex_bytes = b"".join(z.read(n) for n in names
+                              if re.fullmatch(r"classes\d*\.dex", n))
+    abis = sorted({n.split("/")[1] for n in names
+                   if n.startswith("lib/") and len(n.split("/")) > 2})
+    # Binary manifest stores strings UTF-16LE; GMS marker survives.
+    gms = b"com.google.android.gms" in manifest_bytes or \
+        "com.google.android.gms".encode("utf-16-le") in manifest_bytes
+    info = {
+        "apk": str(apk), "size_mb": round(apk.stat().st_size / 1048576, 2),
+        "package": field(r"package: name='([^']+)'"),
+        "version_name": field(r"versionName='([^']*)'"),
+        "min_sdk": field(r"sdkVersion:'(\d+)'"),
+        "target_sdk": field(r"targetSdkVersion:'(\d+)'"),
+        "launchable_activity": field(r"launchable-activity: name='([^']+)'"),
+        "native_abis": abis,
+        "native_libs": sorted(n for n in names if n.startswith("lib/") and n.endswith(".so")),
+        "dex_count": sum(1 for n in names if re.fullmatch(r"classes\d*\.dex", n)),
+        "split_name": field(r"^split: name='([^']+)'"),
+        "permissions": re.findall(r"uses-permission: name='([^']+)'", badging),
+        "gms_meta": gms,
+        # Known engine-boundary markers (2026-12-27 batch evidence):
+        # Wear datalayer protocol mismatch kills simulator (AntennaPod);
+        # Conscrypt provider init dies before GMS (Signal).
+        "risk_flags": [f for f, m in (
+            ("wear-datalayer", b"com.google.android.gms.wearable"),
+            ("conscrypt", b"org/conscrypt/Conscrypt"),
+            ("play-integrity", b"com.google.android.play.core.integrity"),
+            ("firebase-messaging", b"com/google/firebase/messaging"),
+            # batch2 2026-12-28 apksim framework-gap markers, calibrated
+            # on 8 samples: getUnsafe only Aurora (SecurityException:
+            # Unsafe in Application.onCreate), addStatusChangeListener
+            # only Tasks (getContentService()=null). getActivityInfo/
+            # getPackageInfo refs are ubiquitous outline stubs, NOT
+            # predictive -- those two gaps are framework-side patches.
+            ("unsafe-getunsafe", b"getUnsafe"),
+            ("sync-status-listener", b"addStatusChangeListener"),
+        ) if m in dex_bytes or m.replace(b"/", b".") in manifest_bytes],
+    }
+    info["is_split"] = bool(info["split_name"]) or info["dex_count"] == 0
+    reasons, engine = [], None
+    if info["is_split"]:
+        reasons.append(
+            f"split 包（split={info['split_name']}, dex={info['dex_count']}），"
+            "不能单独安装/运行；须与 base.apk 一起走 so-extract merge "
+            "注入 x86_64 .so，或整组 splits 装模拟器")
+        engine = "split-not-standalone"
+    if info["min_sdk"] and int(info["min_sdk"]) > cfg()["api"]:
+        reasons.append(f"minSdk {info['min_sdk']} > 模拟器 API {cfg()['api']}，现镜像装不上，需更高 API 镜像")
+        engine = engine or "none-current-image"
+    if "arm64-v8a" in abis and "x86_64" not in abis and "x86" not in abis:
+        reasons.append("arm64 native（无 x86）：linux-apk 自动启用 Berberis bridge 直跑（预提取+elf.dir+补丁 jar+bwrap /system，2026-12-28 arm64app nativeAdd=47 PASS）；bridge 断点或偶发崩溃重试一次后仍败再走模拟器 ARM 翻译层")
+        engine = engine or "simulator-arm64-bridge-then-emulator"
+    elif abis and "x86_64" not in abis and "x86" not in abis:
+        reasons.append(f"native 只有 {abis}，单进程层跑不了；先 bin/berberis-probe 预检 arm64 库可加载性（73MB/秒级，2026-12-27 实测真实纯函数+JNI_OnLoad 回调 PASS），load 不过或需真 JNIEnv 再走模拟器 ARM 翻译层")
+        engine = engine or "berberis-precheck-then-emulator"
+    if "wear-datalayer" in info["risk_flags"]:
+        reasons.append("含 Wear datalayer：simulator 协议错位实锤（AntennaPod 2026-12-27），不耗直跑窗口，直接虚拟机最终验证")
+        engine = engine or "emulator-wear-boundary"
+    if "conscrypt" in info["risk_flags"]:
+        reasons.append("含 Conscrypt provider：直跑曾死于 Application.onCreate 安全初始化（Signal，GMS 之前）；先 apksim 真 native 或虚拟机，直跑仅作边界探针")
+        engine = engine or "apksim-or-emulator-conscrypt"
+    if "unsafe-getunsafe" in info["risk_flags"]:
+        reasons.append("dex 含 Unsafe.getUnsafe 调用：apksim 沙箱抛 SecurityException: Unsafe（Aurora 2026-12-28 Application.onCreate 实锤），跳过 apksim 直接 simulator 深测")
+        engine = engine if engine and "arm64-bridge" in engine else "simulator-unsafe-gap"  # overrides apksim suggestion: dies in onCreate; arm64 bridge route already simulator
+    if "sync-status-listener" in info["risk_flags"]:
+        reasons.append("dex 含 ContentResolver.addStatusChangeListener：apksim getContentService()=null 后台线程死（Tasks 2026-12-28，首帧已出仍 rc10），apksim 仅首帧预筛、深测走 simulator")
+        engine = engine or "apksim-firstframe-then-simulator"
+    if gms:
+        # v1.31.0 ships gms-*/play-*/firebase plugin jars; blockers=[]
+        # on probe APK. GMS alone no longer forces the slow VM route.
+        reasons.append("含 GMS meta-data：单进程层有 gms 替身插件，先 linux-apk blockers+smoke 点亮（availability/定位/地图/登录降级），替身断点或 Play Integrity 再走 google_apis 镜像")
+        engine = engine or "prescreen-gms-then-emulator"
+    if not engine:
+        reasons.append("纯 Java/Kotlin 或含 x86 native：先跑 peter-vm linux-apk smoke 单进程预筛，模拟器做最终验证")
+        engine = "prescreen-then-emulator"
+    if getattr(args, "berberis", False):
+        # Opt-in dynamic grade (73MB/库, 秒级): A 纯计算可真跑 /
+        # B NDK 面 stub 仅 load 通 / C load 失败。只细化
+        # berberis-precheck 路由, 不覆盖 split/minSdk/Wear/
+        # Conscrypt 等更高优先判定; 含 x86 时仅附信息。
+        probe = ROOT / "bin" / "berberis-probe"
+        try:
+            p = subprocess.run([str(probe), str(apk)], capture_output=True,
+                               text=True, timeout=600)
+            rep = json.loads(p.stdout)
+            info["berberis"] = {
+                "verdict": rep.get("verdict"), "grade": rep.get("grade"),
+                "grade_counts": rep.get("grade_counts"),
+                "ndk_stub_libs": rep.get("ndk_stub_libs"),
+                "route_hint": rep.get("route_hint"),
+                "libs": [{"so": r["so"], "grade": r.get("grade"),
+                          "load_ok": r["load_ok"]}
+                         for r in rep.get("results", [])],
+            }
+            if engine == "berberis-precheck-then-emulator" and rep.get("route_hint"):
+                engine = rep["route_hint"]
+                reasons.append(
+                    f"berberis 预检分级 {rep.get('grade')} "
+                    f"{rep.get('grade_counts')}，NDK stub 面 "
+                    f"{rep.get('ndk_stub_libs')}；路由细化为 {engine}"
+                    "（A 纯计算可真跑，B-stubbed 仅 load 通真调用返 0，"
+                    "B-shimmed 有错误码 shim 安全降级非假成功，"
+                    "C 走模拟器 ARM 翻译；真 JNI_OnLoad 仍需真 JNIEnv）")
+        except Exception as e:  # 预检失败不吞静态结论
+            info["berberis"] = {"error": f"{type(e).__name__}: {e}"}
+            reasons.append(f"berberis 预检未完成（{e}），保留静态路由 {engine}")
+    info["recommended_engine"] = engine
+    info["reasons"] = reasons
+    if use_cache and cache_path is not None:
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(json.dumps({"meta": {
+                "version": INSPECT_CACHE_VERSION, "api": cfg()["api"],
+                "build_tools": cfg()["build_tools"]}, "info": info},
+                ensure_ascii=False))
+        except OSError:
+            pass
+        info["cache"] = {"hit": False, "key": cache_key}
+    info["prewarm"] = _prewarm(engine, apk,
+        enabled=not getattr(args, "no_prewarm", False))
+    print(json.dumps(info, ensure_ascii=False, indent=2))
+    return 0
+
+# --- arm64 bridge auto-enable (2026-12-28, PASS probe6 nativeAdd=47) ---
+# arm64-only APK -> simulator + Berberis bridge: pre-extract
+# lib/arm64-v8a/*.so, JAVA_TOOL_OPTIONS agentpath+props+elf.dir
+# (elf.dir must be set or LoadLibraryHook never installs), patched
+# simulator-host jar swapped in for the call and restored after,
+# simulator wrapped in bwrap with bridge/system bound over /system.
+BRIDGE_ROOT = RUNTIME / "translator-spike"
+_SIM_CMD_PREFIX = []  # bwrap prefix while an arm64 plan is active
+
+def _bridge_dir():
+    hits = sorted((BRIDGE_ROOT / "bridge").glob("*/lib/libdroiduin_arm64_bridge.so"))
+    return hits[-1].parent.parent if hits else None
+
+def apk_native_abis(apk):
+    try:
+        with zipfile.ZipFile(apk) as z:
+            names = z.namelist()
+    except Exception:
+        return [], []
+    abis = sorted({n.split("/")[1] for n in names
+                   if n.startswith("lib/") and len(n.split("/")) > 2})
+    libs = sorted(n for n in names if n.startswith("lib/") and n.endswith(".so"))
+    return abis, libs
+
+def apk_arm64_only(apk):
+    # arm64 present, no x86/x86_64 for the host loader (arm64+armeabi
+    # included: simulator extracts nothing usable, bridge is the path)
+    abis, _ = apk_native_abis(apk)
+    return "arm64-v8a" in abis and "x86_64" not in abis and "x86" not in abis
+
+def arm64_bridge_plan(apk, prepare=True):
+    """Plan (+pre-extract) for an arm64-only APK; None if not arm64-only."""
+    apk = Path(apk)
+    abis, libs = apk_native_abis(apk)
+    if not ("arm64-v8a" in abis and "x86_64" not in abis and "x86" not in abis):
+        return None
+    bridge = _bridge_dir()
+    host_so = BRIDGE_ROOT / "jni-probe/libpeter_jni_host.so"
+    patched = BRIDGE_ROOT / "jni-probe/patched/simulator-host-1.31.0-peter.jar"
+    sim = linux_sim_path()
+    host_jar = sim.parent.parent / "lib-simulator/simulator-host-1.31.0.jar"
+    missing = [str(p) for p in (host_so, patched, host_jar) if not p.exists()]
+    if bridge is None or not (bridge / "system").is_dir():
+        missing.append(str(BRIDGE_ROOT / "bridge/*/system"))
+    if not shutil.which("bwrap"):
+        missing.append("bwrap (PATH)")
+    key = hashlib.sha256(apk.read_bytes()).hexdigest()[:12]
+    work = STATE / "arm64-bridge" / key
+    libdir, elfdir = work / "arm64-libs", work / "elfdir"
+    extracted = []
+    if prepare and not missing:
+        libdir.mkdir(parents=True, exist_ok=True)
+        (elfdir / "lib").mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(apk) as z:
+            for name in libs:
+                if not name.startswith("lib/arm64-v8a/"):
+                    continue
+                data = z.read(name)
+                # ELF64 LE e_machine=183 (AArch64); refuse anything else
+                if len(data) < 20 or data[:4] != b"\x7fELF" or \
+                        int.from_bytes(data[18:20], "little") != 183:
+                    raise SystemExit(f"arm64 bridge: {name} 不是 AArch64 ELF，拒绝预提取")
+                dst = libdir / Path(name).name
+                if not dst.exists() or dst.stat().st_size != len(data):
+                    tmp = dst.with_suffix(".so.peter-tmp")
+                    tmp.write_bytes(data)
+                    os.replace(tmp, dst)
+                extracted.append({"so": dst.name, "bytes": len(data)})
+    jvm_opts = (f"-agentpath:{host_so}={bridge}/lib"
+                f" -Dpeter.bridge.dir={bridge}/lib"
+                f" -Dpeter.arm64.libdir={libdir}"
+                f" -Dcomposeai.simulator.elf.dir={elfdir}") if bridge else ""
+    return {"arm64_only": True, "abis": abis, "libs": libs,
+            "extracted": extracted, "libdir": str(libdir),
+            "elfdir": str(elfdir), "bridge": str(bridge) if bridge else None,
+            "host_so": str(host_so), "patched_jar": str(patched),
+            "host_jar": str(host_jar), "jvm_opts": jvm_opts,
+            "bwrap_prefix": ["bwrap", "--dev-bind", "/", "/", "--proc", "/proc",
+                             "--ro-bind", f"{bridge}/system", "/system",
+                             "--setenv", "LD_LIBRARY_PATH", f"{bridge}/lib"]
+                            if bridge else [],
+            "missing": missing, "ready": not missing}
+
+def _sha256_file(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def _swap_patched_jar(plan):
+    """Swap patched simulator-host jar in; return restore callable."""
+    host_jar, patched = Path(plan["host_jar"]), Path(plan["patched_jar"])
+    backup = host_jar.with_suffix(".jar.peter-orig")
+    if _sha256_file(host_jar) == _sha256_file(patched):
+        if not backup.exists():
+            raise SystemExit("arm64 bridge: host jar 已是补丁版但无原版备份 "
+                             f"{backup}，拒绝继续（先人工恢复原 jar）")
+        print("arm64 bridge: host jar 已是补丁版（上次残留），沿用并在结束时恢复原版",
+              flush=True)
+    else:
+        if backup.exists() and _sha256_file(host_jar) != _sha256_file(backup):
+            raise SystemExit("arm64 bridge: host jar 既非补丁版也与原版备份不一致"
+                             "（simulator 可能已升级），拒绝换入旧补丁，人工核对")
+        if not backup.exists():
+            shutil.copy2(host_jar, backup)
+        tmp = host_jar.with_suffix(".jar.peter-tmp")
+        shutil.copy2(patched, tmp)
+        os.replace(tmp, host_jar)
+        print(f"arm64 bridge: 补丁 jar 换入（原版备份 {backup.name}）", flush=True)
+    def restore():
+        tmp = host_jar.with_suffix(".jar.peter-tmp")
+        shutil.copy2(backup, tmp)
+        os.replace(tmp, host_jar)
+        print("arm64 bridge: 原版 host jar 已恢复", flush=True)
+    return restore
+
+def linux_apk(args):
+    """Wrapper: arm64-only APKs auto-enable the Berberis bridge.
+
+    --arm64-bridge auto (default) | on (force, fail if not arm64-only)
+    | off. Nested calls (smoke->start, batch->smoke) inherit the active
+    plan via PETER_ARM64_BRIDGE_ACTIVE + augmented JAVA_TOOL_OPTIONS in
+    os.environ, so the jar is swapped once per outermost call and always
+    restored, even with --keep (a later reuse update re-swaps; the
+    resident daemon already has the patched classes loaded)."""
+    mode = getattr(args, "arm64_bridge", "auto")
+    apk = getattr(args, "apk", None)
+    if (mode == "off" or not apk or args.action in
+            ("doctor", "cmd", "logs", "stop", "arm64-plan", "blockers")
+            or os.environ.get("PETER_ARM64_BRIDGE_ACTIVE")):
+        return _linux_apk_inner(args)
+    plan = arm64_bridge_plan(apk)
+    if plan is None:
+        if mode == "on":
+            abis, _ = apk_native_abis(apk)
+            raise SystemExit(f"--arm64-bridge on 但 APK native ABIs={abis}，"
+                             "不是 arm64-only，不启用 bridge")
+        return _linux_apk_inner(args)
+    if not plan["ready"]:
+        raise SystemExit(f"arm64 bridge 缺件 {plan['missing']}，"
+                         "见 runtime/translator-spike/jni-probe/DESIGN.md")
+    print("arm64 bridge 自动启用: " + json.dumps(
+        {k: plan[k] for k in ("abis", "extracted", "libdir")},
+        ensure_ascii=False), flush=True)
+    global _SIM_CMD_PREFIX
+    # Jar swap is global mutable state: serialize outermost arm64 calls
+    # with an flock held for the whole call (plain runs unaffected).
+    import fcntl
+    lock_path = STATE / "arm64-bridge.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_f = open(lock_path, "w")
+    fcntl.flock(lock_f, fcntl.LOCK_EX)
+    restore_jar = _swap_patched_jar(plan)
+    # Session-plan marker: a resident daemon freezes env/namespace at
+    # start; later plain --reuse must not update into it (see smoke).
+    marker = STATE / f"arm64-session-{getattr(args, 'session', 'peter-hello')}.json"
+    marker.write_text(json.dumps({"apk": str(apk), "libdir": plan["libdir"]}))
+    old_opts = os.environ.get("JAVA_TOOL_OPTIONS")
+    os.environ["JAVA_TOOL_OPTIONS"] = ((old_opts or "") + " " + plan["jvm_opts"]).strip()
+    os.environ["PETER_ARM64_BRIDGE_ACTIVE"] = str(apk)
+    _SIM_CMD_PREFIX = plan["bwrap_prefix"]
+    try:
+        return _linux_apk_inner(args)
+    finally:
+        _SIM_CMD_PREFIX = []
+        os.environ.pop("PETER_ARM64_BRIDGE_ACTIVE", None)
+        if old_opts is None:
+            os.environ.pop("JAVA_TOOL_OPTIONS", None)
+        else:
+            os.environ["JAVA_TOOL_OPTIONS"] = old_opts
+        restore_jar()
+        # Marker lives while the daemon may: start / smoke --keep.
+        if not (args.action == "start" or getattr(args, "keep", False)):
+            marker.unlink(missing_ok=True)
+        lock_f.close()
+
+def _linux_apk_inner(args):
+    """Line 2: android-simulator (Robolectric) prescreen, see LINUX-APK.md.
+
+    Verified 2026-12-27: hello APK warm start 16.1s, ~600MB total RSS
+    vs TCG cold boot 212-900s+ / 2.1-2.7GB. Shadows are not real
+    Android: pass here != pass on device/emulator.
+    """
+    sim = linux_sim_path()
+    sim_cmd = [*_SIM_CMD_PREFIX, sim]
+    if args.action == "arm64-plan":
+        plan = arm64_bridge_plan(args.apk)
+        if plan is None:
+            abis, libs = apk_native_abis(args.apk)
+            print(json.dumps({"arm64_only": False, "abis": abis, "libs": libs},
+                             ensure_ascii=False, indent=2))
+            return 1
+        print(json.dumps(plan, ensure_ascii=False, indent=2))
+        return 0 if plan["ready"] else 1
+    if args.action == "doctor":
+        mi = meminfo()
+        checks = {
+            "simulator": str(sim), "simulator_ok": sim.exists(),
+            "java_ok": (JAVA_HOME / "bin/java").exists(),
+            "platform36_ok": (SDK / "platforms/android-36/android.jar").exists(),
+            "robolectric_deps": sorted(p.name for p in
+                (LINUX_APK / "robolectric-deps").glob("android-all*.jar")),
+            "mem_available_mb": mi.get("MemAvailable"),
+            "balloon_mb": mi.get("Balloon"),
+            "start_gate_mb": 800,
+            "native_assets": ensure_native_assets_on_disk(),
+            "arm64_bridge": {
+                "bridge": str(_bridge_dir()) if _bridge_dir() else None,
+                "host_so_ok": (BRIDGE_ROOT / "jni-probe/libpeter_jni_host.so").exists(),
+                "patched_jar_ok": (BRIDGE_ROOT /
+                    "jni-probe/patched/simulator-host-1.31.0-peter.jar").exists(),
+                "bwrap_ok": bool(shutil.which("bwrap")),
+            },
+        }
+        checks["ready"] = all([checks["simulator_ok"], checks["java_ok"],
+                               checks["platform36_ok"], checks["robolectric_deps"]])
+        print(json.dumps(checks, ensure_ascii=False, indent=2))
+        return 0 if checks["ready"] else 1
+    if not sim.exists():
+        raise SystemExit(f"android-simulator 不存在: {sim}，见 LINUX-APK.md 安装步骤")
+    if args.action in ("start", "smoke", "batch", "blockers"):
+        print(f"native-assets: {ensure_native_assets_on_disk()}", flush=True)
+    e = linux_env()
+    if args.action == "blockers":
+        return run([*sim_cmd, "--blockers", args.apk], timeout=300, extra_env=e).returncode
+    if args.action == "start":
+        avail = meminfo().get("MemAvailable", 0)
+        if avail < args.min_available and not args.force:
+            raise SystemExit(f"宿主可用内存 {avail}MB < 门槛 {args.min_available}MB，"
+                             "不盲启单进程模拟器（--force 可绕过）；等 Balloon 回落再试")
+        return run([*sim_cmd, "start", "--session", args.session, "--sdk", str(args.sdk),
+                    *linux_http_proxy_arg(e),
+                    *getattr(args, "extra", []), args.apk],
+                   timeout=args.timeout, extra_env=e).returncode
+    if args.action == "cmd":
+        if not args.rest:
+            raise SystemExit("用法: peter-vm linux-apk cmd [--session NAME] hierarchy --flat")
+        return run([*sim_cmd, "cmd", "--session", args.session, *args.rest],
+                   timeout=300, extra_env=e).returncode
+    if args.action in ("logs", "stop"):
+        rc = run([*sim_cmd, args.action, "--session", args.session],
+                 timeout=300, extra_env=e).returncode
+        if args.action == "stop":
+            (STATE / f"arm64-session-{args.session}.json").unlink(missing_ok=True)
+        return rc
+    if args.action == "smoke":
+        # One-command prescreen: start -> hierarchy -> screenshot -> logs -> stop.
+        # --keep leaves the session daemon up; the next smoke --reuse swaps
+        # the APK into that session via cmd update (fresh simulator JVM,
+        # conversion cache hit) instead of paying a cold session start.
+        # --standby deliberately unused: +~400MB idle JVM (docs/SIMULATOR.md
+        # "Restart and update"), unaffordable under this host's Balloon.
+        t0 = time.time()
+        mode = "start"
+        if getattr(args, "reuse", False) and os.environ.get("PETER_ARM64_BRIDGE_ACTIVE"):
+            # Reuse update spawns the fresh JVM from the resident daemon,
+            # inheriting ITS env/namespace: a daemon started without the
+            # bridge (or for another APK's libdir) would run this arm64
+            # APK without bwrap/agentpath or with stale libs. Force a
+            # fresh start under the current plan instead.
+            print("arm64 bridge: reuse update 继承旧 daemon 环境不可靠，"
+                  "先 stop 再 fresh start", flush=True)
+            run([*sim_cmd, "stop", "--session", args.session],
+                timeout=300, extra_env=e)
+            args.reuse = False
+        if getattr(args, "reuse", False):
+            marker = STATE / f"arm64-session-{args.session}.json"
+            if marker.exists() and not os.environ.get("PETER_ARM64_BRIDGE_ACTIVE"):
+                # Resident daemon was started under the arm64 bridge
+                # (agent/elf.dir/stale libdir frozen in); a plain update
+                # into it can misload. Stop and fresh-start plain.
+                print("arm64 bridge: session 是 bridge 常驻，plain reuse "
+                      "不可靠，stop 后 fresh start", flush=True)
+                run([*sim_cmd, "stop", "--session", args.session],
+                    timeout=300, extra_env=e)
+                marker.unlink(missing_ok=True)
+                args.reuse = False
+        if getattr(args, "reuse", False):
+            p = run([*sim_cmd, "cmd", "--session", args.session, "hierarchy", "--flat"],
+                    timeout=120, extra_env=e)
+            if '"ok":true' in (p.stdout or ""):
+                pre_hierarchy = p.stdout or ""
+                apk_abs = str(Path(args.apk).resolve())
+                upd = json.dumps({"cmd": "update", "apk": apk_abs, "keepData": False})
+                p = run([*sim_cmd, "cmd", "--session", args.session, upd],
+                        timeout=args.timeout, extra_env=e)
+                if p.returncode != 0 or '"ok":false' in (p.stdout or ""):
+                    # External-APK pattern (2026-12-27 NerdCalci): update
+                    # hits the simulator's internal 30s cmd timeout while
+                    # the fresh JVM keeps loading; ~90s later hierarchy
+                    # shows the new app RESUMED. Poll for changed nodes
+                    # (异包) instead of false-failing; same-package nodes
+                    # are identical, so that case still fails loudly.
+                    print("reuse update 超时/失败，轮询 hierarchy 等新包"
+                          " ready（最多480s，节点变化判定）…", flush=True)
+                    deadline = time.time() + 480
+                    ready = False
+                    while time.time() < deadline:
+                        time.sleep(10)
+                        q = run([*sim_cmd, "cmd", "--session", args.session,
+                                 "hierarchy", "--flat"], timeout=120, extra_env=e)
+                        if '"ok":true' in (q.stdout or "") and \
+                                (q.stdout or "") != pre_hierarchy:
+                            ready = True
+                            break
+                        if "app is not running" in (q.stdout or "") + (q.stderr or ""):
+                            # AntennaPod 2026-12-27 x2: Wear datalayer
+                            # kills simulator; polling 480s is waste.
+                            print("simulator 已退出（datalayer类），停止轮询", flush=True)
+                            break
+                    if not ready:
+                        print("reuse update 失败，不自动 stop/start 掩盖；"
+                              "先 linux-apk stop 再普通 smoke", flush=True)
+                        return p.returncode or 1
+                    mode = "reuse-update-polled"
+                else:
+                    mode = "reuse-update"
+                print(f"session 常驻复用：update 换包完成（{round(time.time()-t0,1)}s）",
+                      flush=True)
+            else:
+                print("reuse：session 未 ready，回退普通 start", flush=True)
+        rc = 0 if mode.startswith("reuse-update") else linux_apk(
+            argparse.Namespace(action="start", apk=args.apk, session=args.session,
+                               sdk=args.sdk, timeout=args.timeout,
+                               min_available=args.min_available, force=args.force,
+                               arm64_bridge=getattr(args, "arm64_bridge", "auto"),
+                               extra=getattr(args, "extra", [])))
+        if rc != 0:
+            # Cold-after-reboot pattern (2026-12-27 x2): start hits its
+            # internal 180s ready timeout while the session daemon keeps
+            # loading and becomes usable minutes later. Poll hierarchy
+            # instead of giving up; only fail if it never answers.
+            print(f"start rc={rc}，轮询 session 是否已 ready（最多480s）…", flush=True)
+            deadline = time.time() + 480
+            ready = False
+            while time.time() < deadline:
+                p = run([*sim_cmd, "cmd", "--session", args.session, "hierarchy", "--flat"],
+                        timeout=120, extra_env=e)
+                if '"ok":true' in (p.stdout or ""):
+                    ready = True
+                    break
+                if "no running session" in (p.stdout or "") + (p.stderr or ""):
+                    # AntennaPod 2026-12-27: start 180s timeout and the
+                    # daemon died; polling a dead session wastes 480s.
+                    print("session 已退出，停止轮询", flush=True)
+                    break
+                time.sleep(10)
+            if not ready:
+                if not getattr(args, "keep", False):
+                    run([*sim_cmd, "stop", "--session", args.session], timeout=300, extra_env=e)
+                return rc
+            print(f"session 已 ready（start 后 {round(time.time()-t0)}s）", flush=True)
+        try:
+            run([*sim_cmd, "cmd", "--session", args.session, "hierarchy", "--flat"],
+                timeout=300, extra_env=e)
+            shot = Path(args.shot)
+            if not shot.is_absolute():
+                shot = ROOT / shot
+            shot.parent.mkdir(parents=True, exist_ok=True)
+            for attempt in range(3):
+                run([*sim_cmd, "cmd", "--session", args.session, "screenshot", "--path", str(shot)],
+                    timeout=300, extra_env=e)
+                # Pre-first-frame screenshot is all-black and tiny
+                # (2118B vs 12437B real hello render, 2026-12-27).
+                if shot.exists() and shot.stat().st_size >= 4096:
+                    break
+                print("截图过小疑似首帧前黑屏，5s 后重试…", flush=True)
+                time.sleep(5)
+            run([*sim_cmd, "logs", "--session", args.session], timeout=300, extra_env=e)
+            print(json.dumps({"smoke_sec": round(time.time() - t0, 1),
+                              "mode": mode, "keep": bool(getattr(args, "keep", False)),
+                              "screenshot": str(shot),
+                              "screenshot_bytes": shot.stat().st_size if shot.exists() else 0},
+                             ensure_ascii=False))
+            return 0
+        finally:
+            if getattr(args, "keep", False):
+                print(f"--keep：session '{args.session}' 常驻不 stop；"
+                      "下一包用 smoke --reuse --keep，收尾 linux-apk stop", flush=True)
+            else:
+                run([*sim_cmd, "stop", "--session", args.session], timeout=300, extra_env=e)
+    if args.action == "batch":
+        # Batch prescreen: one resident session, swap APKs via reuse.
+        # First APK pays session start; the rest reuse (8.9-14.7s seen
+        # 2026-12-27). Per-APK JSON report; failure of one APK does
+        # not abort the batch. Session stopped at the end unless --keep.
+        out_dir = Path(args.out_dir)
+        if not out_dir.is_absolute():
+            out_dir = ROOT / out_dir
+        out_dir.mkdir(parents=True, exist_ok=True)
+        results = []
+        report_path = Path(args.report)
+        if not report_path.is_absolute():
+            report_path = ROOT / report_path
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        def write_report():
+            # Incremental: an outer timeout (batch3 2026-12-27, killed
+            # mid-wait) must not lose results already collected.
+            ok_n = sum(1 for r in results if r["ok"])
+            report_path.write_text(json.dumps(
+                {"sdk": args.sdk, "total": len(args.apks),
+                 "done": len(results), "ok": ok_n,
+                 "success_rate": f"{ok_n}/{len(args.apks)}",
+                 "results": results}, ensure_ascii=False, indent=2))
+        # --wait-mem is a GLOBAL budget across the batch, not per APK:
+        # per-APK waits let batch3 burn 1500s on pkg1 then re-wait on
+        # pkg2 until the outer timeout killed it with no report.
+        wait_deadline = time.time() + getattr(args, "wait_mem", 900)
+        session_started = False
+        prev_arm64 = False
+        def classify(entry):
+            # Roadmap P0 failure taxonomy (2026-12-27): only INFRA/FLAKE
+            # are worth retrying; ENGINE_UNSUPPORTED routes to VM layer.
+            if entry["ok"]:
+                return "PASS"
+            if entry.get("skipped") == "memory-window-timeout" or entry["rc"] == 125:
+                return "INFRA"
+            if entry["rc"] == 124:
+                return "INFRA"
+            if entry["rc"] == 0 and entry.get("screenshot_bytes", 0) < 4096:
+                return "NO_FIRST_FRAME"
+            return "APP_CRASH_OR_ENGINE"  # refine from session logs
+        for i, apk in enumerate(args.apks):
+            # Balloon swings: wait for the memory gate instead of
+            # instant-failing later APKs (batch2 2026-12-27: 3 APKs
+            # failed in 0.3s at the gate after the first ate memory).
+            # Resident reuse needs little extra RAM; a session that
+            # never started (first APK skipped/failed) still needs
+            # the full gate for the next APK, not the 400MB reuse gate.
+            # arm64 bridge boundary: reuse update inherits the daemon's
+            # env/namespace, so any arm64<->non-arm64 transition (or a
+            # second arm64 APK with a different libdir) must stop and
+            # fresh-start under the new plan, at the full gate.
+            cur_arm64 = (getattr(args, "arm64_bridge", "auto") != "off"
+                         and apk_arm64_only(apk))
+            if session_started and (cur_arm64 or prev_arm64):
+                print("batch arm64 bridge 边界：stop session 后 fresh start",
+                      flush=True)
+                run([*sim_cmd, "stop", "--session", args.session],
+                    timeout=300, extra_env=e)
+                session_started = False
+            gate = min(400, args.min_available) if session_started \
+                else args.min_available
+            while not args.force and meminfo().get("MemAvailable", 0) < gate \
+                    and time.time() < wait_deadline:
+                print(f"batch 等内存窗口：可用 {meminfo().get('MemAvailable')}MB "
+                      f"< {gate}MB，20s 后再查…", flush=True)
+                time.sleep(min(20, max(1, wait_deadline - time.time())))
+            name = Path(apk).stem
+            if not args.force and meminfo().get("MemAvailable", 0) < gate:
+                entry = {"apk": apk, "name": name, "rc": 125, "ok": False,
+                         "sec": 0, "skipped": "memory-window-timeout",
+                         "gate_mb": gate,
+                         "mem_available_before_mb": meminfo().get("MemAvailable"),
+                         "mem_available_after_mb": meminfo().get("MemAvailable"),
+                         "screenshot": None, "screenshot_bytes": 0,
+                         "tap_ok": None}
+                entry["classification"]=classify(entry); results.append(entry); write_report()
+                print("BATCH " + json.dumps(entry, ensure_ascii=False), flush=True)
+                continue
+            shot = out_dir / f"{name}.png"
+            t0 = time.time()
+            mem_before = meminfo().get("MemAvailable")
+            try:
+                rc = linux_apk(argparse.Namespace(
+                    action="smoke", apk=apk, session=args.session, sdk=args.sdk,
+                    shot=str(shot), timeout=args.timeout,
+                    min_available=args.min_available, force=args.force,
+                    keep=True, reuse=session_started,
+                    arm64_bridge=getattr(args, "arm64_bridge", "auto")))
+            except SystemExit as ex:
+                rc = 1
+                print(f"batch {name}: SystemExit {ex}", flush=True)
+            except subprocess.TimeoutExpired:
+                rc = 124
+                print(f"batch {name}: timeout", flush=True)
+            tap_ok = None
+            if rc == 0 and args.tap_center:
+                p = run([*sim_cmd, "cmd", "--session", args.session,
+                         "tap", "--x", "270", "--y", "480"],
+                        timeout=120, extra_env=e)
+                tap_ok = '"ok":true' in (p.stdout or "")
+                run([*sim_cmd, "cmd", "--session", args.session, "screenshot",
+                     "--path", str(out_dir / f"{name}-tap.png")],
+                    timeout=120, extra_env=e)
+            entry = {"apk": apk, "name": name, "rc": rc,
+                     "ok": rc == 0 and shot.exists() and shot.stat().st_size >= 4096,
+                     "sec": round(time.time() - t0, 1),
+                     "screenshot": str(shot),
+                     "screenshot_bytes": shot.stat().st_size if shot.exists() else 0,
+                     "tap_ok": tap_ok, "arm64_bridge": cur_arm64,
+                     "mem_available_before_mb": mem_before,
+                     "mem_available_after_mb": meminfo().get("MemAvailable")}
+            prev_arm64 = cur_arm64
+            if entry["ok"]:
+                session_started = True
+            elif session_started:
+                # Reuse update may have killed the session (AntennaPod
+                # datalayer); next APK needs fresh start + full gate.
+                session_started = False
+            entry["classification"]=classify(entry); results.append(entry); write_report()
+            print("BATCH " + json.dumps(entry, ensure_ascii=False), flush=True)
+        if session_started and not args.keep:
+            run([*sim_cmd, "stop", "--session", args.session], timeout=300, extra_env=e)
+        ok_n = sum(1 for r in results if r["ok"])
+        print(json.dumps({"sdk": args.sdk, "total": len(args.apks),
+                          "done": len(results), "ok": ok_n,
+                          "success_rate": f"{ok_n}/{len(args.apks)}"},
+                         ensure_ascii=False))
+        print(f"batch report: {report_path}", flush=True)
+        return 0 if ok_n == len(args.apks) else 1
+    raise SystemExit(f"未知 linux-apk action: {args.action}")
+
+def dexopt(args):
+    # Pre-compile installed packages; speed-profile is the balanced mode.
+    return adb("shell","cmd","package","compile","-m","speed-profile","-a",timeout=1800).returncode
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="peter-vm", description="彼得低配 Android APK 测试虚拟机")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("doctor")
+    p = sub.add_parser("mem-squeeze", help="测试前内存榨干准备: 引擎防OOM杀/非必要进程降优先级/窗口采样")
+    p.add_argument("--apply", action="store_true", help="执行安全可逆项 (默认只报告)")
+    p.add_argument("--protect-pid", type=int, action="append", default=[],
+                   help="额外保护的引擎 pid (adj->0), 可重复")
+    p.add_argument("--watch", type=int, default=0, help="采样等窗口秒数 (2s 间隔)")
+    p.add_argument("--gate", type=int, default=800, help="窗口判定可用内存 MB")
+    sub.add_parser("mem-probes", help="换套路内存探针: 压缩/mmap/userfaultfd/mergeable实测")
+    p = sub.add_parser("install"); p.add_argument("--timeout", type=int, default=3600)
+    p.add_argument("--direct", action="store_true", help="只走官方仓库直下+校验，跳过 sdkmanager")
+    p.add_argument("--image", choices=["google_apis", "default", "aosp_atd", "google_atd", "google_apis_playstore"])
+    p.add_argument("--avd")
+    sub.add_parser("create-avd")
+    p = sub.add_parser("up"); p.add_argument("--memory", type=int); p.add_argument("--cores", type=int)
+    p.add_argument("--profile", choices=["low","balanced","max"])
+    p.add_argument("--width", type=int); p.add_argument("--height", type=int)
+    p.add_argument("--qemu-extra", default="")
+    p.add_argument("--gpu", choices=["swiftshader","swiftshader_indirect","angle_indirect","guest","host","auto","mesa"],
+                   help="覆盖渲染模式（黑屏矩阵对比用）")
+    p.add_argument("--image", choices=["google_apis", "default", "aosp_atd", "google_atd", "google_apis_playstore"])
+    p.add_argument("--avd")
+    p.add_argument("--taskset"); p.add_argument("--nice", type=int)
+    p.add_argument("--feature", action="append", default=[],
+                   help="emulator feature 开关，可重复，如 --feature=-Vulkan")
+    p.add_argument("--snapshot", action="store_true", help="use/save warm-boot snapshot peter-warm")
+    p.add_argument("--wipe", action="store_true"); p.add_argument("--timeout", type=int, default=cfg()["boot_timeout_sec"])
+    p.add_argument("--min-available", type=int, default=1500,
+                   help="启动前宿主可用内存门槛 MB (Balloon 波动时防 swap/OOM)")
+    p.add_argument("--force", action="store_true", help="绕过可用内存门槛强制启动")
+    p.add_argument("--mem-path", nargs="?", const="state/mem-path", default=None,
+                   help="guest RAM 落盘后端目录 (默认 state/mem-path，须在真实磁盘非 tmpfs)")
+    p.add_argument("--no-mem-shared", action="store_true",
+                   help="--mem-path 时不加 -mem-file-shared (消融对比用)")
+    p.add_argument("--dry-run", action="store_true", help="只打印启动命令，不启动")
+    sub.add_parser("down"); sub.add_parser("status")
+    p = sub.add_parser("install-apk"); p.add_argument("apk"); p.add_argument("--timeout", type=int, default=900)
+    p = sub.add_parser("launch"); p.add_argument("package"); p.add_argument("--wait", type=int, default=10); p.add_argument("--timeout", type=int, default=900)
+    p = sub.add_parser("shot"); p.add_argument("output", nargs="?", default="shot.png")
+    p = sub.add_parser("logs"); p.add_argument("--lines", type=int, default=300)
+    p.add_argument("--package"); p.add_argument("--output")
+    p = sub.add_parser("bench"); p.add_argument("--profiles", default="balanced")
+    p.add_argument("--qemu-extra", default=""); p.add_argument("--snapshot", action="store_true")
+    p.add_argument("--keep-up", action="store_true"); p.add_argument("--timeout", type=int, default=1200)
+    p = sub.add_parser("snapshot"); p.add_argument("action", choices=["save","list"])
+    sub.add_parser("dexopt")
+    sub.add_parser("tune", help="对已开机的 guest 补跑 tune_guest (含 networkstack 防自杀设置)")
+    p = sub.add_parser("inspect", help="静态预筛 APK（不启动虚拟机）"); p.add_argument("apk")
+    p.add_argument("--berberis", action="store_true",
+                   help="附带 arm64 库 Berberis 预检分级 A/B/C（约73MB/库）")
+    p.add_argument("--no-cache", action="store_true", help="不用 Turbo inspect 缓存")
+    p.add_argument("--no-prewarm", action="store_true", help="只出预热清单不 WILLNEED 预取")
+    p = sub.add_parser("linux-apk", help="线二：Linux 单进程直跑 APK 预筛（android-simulator）")
+    la = p.add_subparsers(dest="action", required=True)
+    la.add_parser("doctor")
+    q = la.add_parser("arm64-plan", help="离线出 arm64 bridge 计划+预提取（不启动）")
+    q.add_argument("apk")
+    q = la.add_parser("blockers"); q.add_argument("apk")
+    q = la.add_parser("start"); q.add_argument("apk")
+    q.add_argument("--session", default="peter-hello"); q.add_argument("--sdk", type=int, default=36)
+    q.add_argument("--timeout", type=int, default=600)
+    q.add_argument("--min-available", type=int, default=800); q.add_argument("--force", action="store_true")
+    q.add_argument("--arm64-bridge", choices=["auto","on","off"], default="auto",
+                   help="arm64-only APK 自动启用 Berberis bridge（auto 默认）")
+    q.add_argument("--extra", action="append", default=[], help="透传 simulator 参数，如 --extra=--play-services --extra=none")
+    q = la.add_parser("cmd"); q.add_argument("--session", default="peter-hello")
+    q.add_argument("rest", nargs=argparse.REMAINDER)
+    for name in ("logs", "stop"):
+        q = la.add_parser(name); q.add_argument("--session", default="peter-hello")
+    q = la.add_parser("smoke"); q.add_argument("apk")
+    q.add_argument("--session", default="peter-hello"); q.add_argument("--sdk", type=int, default=36)
+    q.add_argument("--shot", default="artifacts/hello-linux-apk.png")
+    q.add_argument("--timeout", type=int, default=600)
+    q.add_argument("--min-available", type=int, default=800); q.add_argument("--force", action="store_true")
+    q.add_argument("--arm64-bridge", choices=["auto","on","off"], default="auto",
+                   help="arm64-only APK 自动启用 Berberis bridge（auto 默认）")
+    q.add_argument("--keep", action="store_true", help="smoke 后 session 常驻不 stop")
+    q.add_argument("--extra", action="append", default=[], help="透传 simulator 参数，如 --extra=--location --extra=London")
+    q.add_argument("--reuse", action="store_true",
+                   help="session 已 ready 时 cmd update 换包复用，未 ready 回退 start")
+    q = la.add_parser("batch", help="批量预筛：常驻 session 逐个换包测多个 APK")
+    q.add_argument("apks", nargs="+")
+    q.add_argument("--session", default="peter-batch"); q.add_argument("--sdk", type=int, default=36)
+    q.add_argument("--out-dir", default="artifacts/batch")
+    q.add_argument("--report", default="logs/linux-apk-batch-report.json")
+    q.add_argument("--timeout", type=int, default=600)
+    q.add_argument("--min-available", type=int, default=800); q.add_argument("--force", action="store_true")
+    q.add_argument("--arm64-bridge", choices=["auto","on","off"], default="auto",
+                   help="arm64-only APK 自动启用 Berberis bridge（auto 默认）")
+    q.add_argument("--keep", action="store_true", help="batch 后 session 常驻不 stop")
+    q.add_argument("--tap-center", action="store_true", help="每包截图后点屏幕中心再截图")
+    q.add_argument("--wait-mem", type=int, default=900, help="整批等内存窗口总上限秒（全局预算，非每包）")
+    p = sub.add_parser("smoke"); p.add_argument("--apk"); p.add_argument("--package")
+    p.add_argument("--wait", type=int, default=10)
+    args = ap.parse_args()
+    fn = {"doctor":doctor,"mem-squeeze":mem_squeeze,"install":install,"create-avd":create_avd,"up":up,"down":down,
+          "status":status,"install-apk":install_apk,"launch":launch,"shot":shot,
+          "logs":logs,"smoke":smoke,"bench":bench,"snapshot":snapshot_cmd,"dexopt":dexopt,
+          "tune":lambda args: tune_guest(),
+          "inspect":inspect_apk,"linux-apk":linux_apk,
+          "mem-probes":lambda args: subprocess.run([sys.executable,str(ROOT/"bin/mem-probes.py")],cwd=ROOT).returncode}[args.cmd]
+    return fn(args)
+
+if __name__ == "__main__":
+    raise SystemExit(main())

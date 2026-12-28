@@ -1,0 +1,18 @@
+{
+  "abi": "x86_64",
+  "accel": "off",
+  "api": 30,
+  "avd_name": "peter-low",
+  "boot_timeout_sec": 1200,
+  "build_tools": "build-tools;34.0.0",
+  "cores": 2,
+  "data_partition_mb": 4096,
+  "density": 240,
+  "gpu": "swiftshader_indirect",
+  "height": 1280,
+  "image": "google_apis",
+  "java_major": 21,
+  "memory_mb": 2048,
+  "system_image": "system-images;android-30;google_apis;x86_64",
+  "width": 720
+}

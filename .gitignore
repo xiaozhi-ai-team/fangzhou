@@ -1,0 +1,14 @@
+runtime/
+artifacts/
+logs/
+state/
+__pycache__/
+*.pyc
+*.orig*
+*.apk
+*.keystore
+probeapp/build/
+probeapp/libs/
+probeapp/dl/
+testapp/build/
+.peter-truststore.jks

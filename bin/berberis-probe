@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Berberis arm64 native 预检: APK/.so 的 arm64 库能否翻译加载。
+
+2026-12-27 实测: bridge_init 0.2-0.37s, 真实 libbrotlidec 纯函数
+解压 PASS, JNI_OnLoad+GetEnv 回调 PASS, 峰值 RSS ~73MB。
+真实 JNI_OnLoad 需真 JNIEnv(FindClass 等), 本预检只判 load。
+
+host stub (2026-12-27 晚): 依赖 libjnigraphics/libandroid 等 NDK
+库的 arm64 库此前 load 全失败, 真因不是 guest 命名空间 (strace
+实锤 guest 侧库找得到), 而是 proxy 加载器在宿主侧 dlopen 同名
+x86_64 库 (如 libjnigraphics.so) 不存在而 abort。探针以
+PETER_HOST_STUB=1 让 host_symbol 回调对宿主缺失符号返回零 stub
+(glibc 真符号 malloc/expf 等仍走真实现), load 即可通过;
+host_stub_libs/count 报告缺失的宿主 NDK 面。注意: stub 函数被
+真实调用只返回 0, load ok 不等于 NDK 功能可用。
+用法: berberis-probe <app.apk|lib.so> [--json]
+"""
+import json, os, shutil, subprocess, sys, tempfile, zipfile
+from collections import Counter
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+RUN = ROOT / "runtime/translator-spike/probe/run-probe.sh"
+REAL = ROOT / "runtime/translator-spike/probe/real-arm64"
+
+# 分级 (2026-12-27 19:07 轮): 只看 stub 涉及的库名, 不看计数
+# (libandroid 473 是 proxy 枚举整库符号面, 非实际调用数)。
+# A 纯计算: stub 仅 libc/libm/libdl 等 glibc 面, 真函数可真跑
+#   (brotli 解压实测 PASS); B NDK-stubbed: load 通但
+#   libandroid/libjnigraphics/EGL 等宿主实现缺失, 真调用只返 0;
+# C load 失败: 直接走模拟器 ARM 翻译层。
+GLIBC_STUB_OK = {"libc.so", "libm.so", "libdl.so", "libpthread.so",
+                 "librt.so", "liblog.so"}
+
+def elf_needed(host_path: Path) -> list:
+    try:
+        out = subprocess.run(["readelf", "-d", str(host_path)],
+                             capture_output=True, text=True, timeout=15).stdout
+    except Exception:
+        return []
+    return [l.split("[")[1].rstrip("]") for l in out.splitlines()
+            if "(NEEDED)" in l and "[" in l]
+
+def elf_dynsyms(host_path: Path, undefined: bool) -> set:
+    try:
+        out = subprocess.run(["readelf", "--dyn-syms", "-W", str(host_path)],
+                             capture_output=True, text=True, timeout=15).stdout
+    except Exception:
+        return set()
+    syms = set()
+    for l in out.splitlines():
+        parts = l.split()
+        if len(parts) >= 8 and parts[0].rstrip(":").isdigit():
+            name = parts[7].split("@")[0]
+            if name and (parts[6] == "UND") == undefined:
+                syms.add(name)
+    return syms
+
+_SYS_EXPORTS = {}
+def system_exports(lib: str) -> set:
+    if lib not in _SYS_EXPORTS:
+        p = (ROOT / "runtime/translator-spike/bridge/0.4.9+digitalis.8d41ecf7"
+             / "system/lib64/arm64" / lib)
+        _SYS_EXPORTS[lib] = elf_dynsyms(p, undefined=False) if p.exists() else set()
+    return _SYS_EXPORTS[lib]
+
+def grade_result(r: dict) -> str:
+    if not r["load_ok"]:
+        return "C-load-fail"
+    # 只按 guest 库直接 NEEDED 的 NDK 库分级: proxy 加载时会枚举
+    # 传递依赖整库符号面 (如 avif 不依赖 libandroid, 却出现
+    # libandroid 473 stub 枚举), 那是加载噪声非该库的真实需求。
+    needed = set(r.get("needed_libs") or [])
+    ndk = sorted((set(r["host_stub_libs"]) - GLIBC_STUB_OK) & needed) \
+        if needed else sorted(set(r["host_stub_libs"]) - GLIBC_STUB_OK)
+    # NEEDED 但零导入符号的 NDK 库不算需求 (jxlcoder NEEDED
+    # libandroid 却不导入任何 A* 符号, 2026-12-27 readelf 实锤):
+    # 用 guest 系统库导出表与本库 UND 符号求交验证。
+    und = set(r.get("und_syms") or [])
+    if und:
+        unused = [l for l in ndk if system_exports(l)
+                  and not (und & system_exports(l))]
+        r["ndk_unused_needed"] = unused
+        ndk = [l for l in ndk if l not in unused]
+    # shim 覆盖的 NDK 库 (libjnigraphics 3 符号, 2026-12-27 实测
+    # 返回 -1 错误码+清出参, 非零 stub 假成功): 单独一档
+    # B-ndk-shimmed = load 通且真调用走错误路径安全降级,
+    # 仍非功能通 (真像素需 JVM Bitmap), 不升 A。
+    # 按符号验证: shim 只覆盖个别符号 (libandroid 仅 ANativeWindow 5 个),
+    # 该库被本 so 导入的符号 (und ∩ 系统库导出表) 全部有 shim 才算
+    # shimmed; 导出表缺失时退回整库判定。
+    shim_syms = r.get("host_shim_syms", {})
+    def fully_shimmed(lib):
+        if lib not in r.get("host_shim_libs", {}):
+            return False
+        imported = und & system_exports(lib)
+        if not imported:
+            return True
+        return imported <= set(shim_syms.get(lib, []))
+    shimmed = sorted(l for l in ndk if fully_shimmed(l))
+    r["ndk_shim_libs"] = shimmed
+    r["ndk_stub_libs"] = [l for l in ndk if l not in shimmed]
+    if r["ndk_stub_libs"]:
+        return "B-ndk-stubbed"
+    return "B-ndk-shimmed" if shimmed else "A-pure-compute"
+
+def probe_so(so_in_spike: str) -> dict:
+    env = dict(os.environ, PETER_HOST_STUB="1")
+    p = subprocess.run([str(RUN), "-", so_in_spike], capture_output=True,
+                       text=True, timeout=90, env=env)
+    ok = "LOAD_ONLY PASS" in p.stdout
+    rss = None
+    for line in p.stdout.splitlines():
+        if "peak_rss_mb=" in line:
+            rss = float(line.split("peak_rss_mb=")[1])
+    stub_libs = Counter()
+    shim_libs = Counter()
+    shim_syms = {}
+    for line in p.stderr.splitlines():
+        if line.startswith("[host-stub] "):
+            parts = line.split()
+            if len(parts) >= 2:
+                stub_libs[parts[1]] += 1
+        elif line.startswith("[host-shim-query] "):
+            parts = line.split()
+            if len(parts) >= 2:
+                shim_libs[parts[1]] += 1
+            if len(parts) >= 3:
+                shim_syms.setdefault(parts[1], set()).add(parts[2])
+        elif line.startswith("[host-real] ") and line.endswith("(mesa)"):
+            # EGL/GLES 真转发到宿主 Mesa (2026-12-27 实测 guest 纹理
+            # 上传+FBO 回读 PASS), 按 shimmed 计 (功能真通, 非降级)。
+            parts = line.split()
+            if len(parts) >= 3:
+                shim_libs[parts[1]] += 1
+                shim_syms.setdefault(parts[1], set()).add(parts[2])
+    tail = [l for l in (p.stdout + p.stderr).strip().splitlines()
+            if not l.startswith(("[host-stub] ", "[host-shim-query] "))][-3:]
+    host_path = ROOT / "runtime/translator-spike" / so_in_spike.removeprefix("/spike/")
+    return {"so": so_in_spike, "load_ok": ok, "peak_rss_mb": rss,
+            "rc": p.returncode,
+            "needed_libs": elf_needed(host_path),
+            "und_syms": sorted(elf_dynsyms(host_path, undefined=True)),
+            "host_stub_libs": dict(stub_libs),
+            "host_shim_libs": dict(shim_libs),
+            "host_shim_syms": {k: sorted(v) for k, v in shim_syms.items()},
+            "host_stub_count_capped": sum(stub_libs.values()),
+            "tail": tail}
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__); return 2
+    target = Path(sys.argv[1])
+    results = []
+    if target.suffix == ".apk":
+        with zipfile.ZipFile(target) as z:
+            libs = [n for n in z.namelist()
+                    if n.startswith("lib/arm64-v8a/") and n.endswith(".so")]
+            if not libs:
+                print(json.dumps({"apk": str(target), "arm64_libs": [],
+                                  "verdict": "no-arm64-native",
+                                  "grade": None, "grade_counts": {},
+                                  "ndk_stub_libs": [], "route_hint": None},
+                                 ensure_ascii=False))
+                return 0
+            # extract into spike tree so bwrap /spike can see them
+            dest = ROOT / "runtime/translator-spike/probe/precheck"
+            if dest.exists(): shutil.rmtree(dest)
+            dest.mkdir(parents=True)
+            for n in libs:
+                (dest / Path(n).name).write_bytes(z.read(n))
+            # 系统库拷进同目录: guest linker 先搜 app 目录再搜
+            # /system/lib64/arm64 (strace 实锤), 同目录副本无害且
+            # 保证版本与 bridge bundle 一致
+            sysdir = ROOT / "runtime/translator-spike/bridge/0.4.9+digitalis.8d41ecf7/system/lib64/arm64"
+            for extra in ("libjnigraphics.so", "libandroid.so", "libnativewindow.so",
+                          "libEGL.so", "libGLESv2.so", "libvulkan.so", "libaaudio.so",
+                          "libmediandk.so", "libcamera2ndk.so", "libbinder_ndk.so"):
+                src = sysdir / extra
+                if src.exists() and not (dest / extra).exists():
+                    shutil.copy(src, dest / extra)
+        for n in libs:
+            r = probe_so(f"/spike/probe/precheck/{Path(n).name}")
+            r["so"] = n; results.append(r)
+    else:
+        # copy single .so into precheck dir
+        dest = ROOT / "runtime/translator-spike/probe/precheck"
+        if dest.exists(): shutil.rmtree(dest)
+        dest.mkdir(parents=True)
+        shutil.copy(target, dest / target.name)
+        # 同目录 sibling .so 一并带上: 单库常依赖同包库
+        # (libbrotlidec -> libbrotlicommon, 2026-12-27 实测
+        # 缺依赖会被误判 C-load-fail, 与翻译能力无关)
+        for sib in target.parent.glob("*.so"):
+            if sib.name != target.name and not (dest / sib.name).exists():
+                shutil.copy(sib, dest / sib.name)
+        results.append(probe_so(f"/spike/probe/precheck/{target.name}"))
+    for r in results:
+        r["grade"] = grade_result(r)
+        r["und_count"] = len(r.pop("und_syms", []))
+    ok = all(r["load_ok"] for r in results)
+    grades = Counter(r["grade"] for r in results)
+    # 整体等级取最差一档: C > B > A
+    overall = ("C-load-fail" if grades.get("C-load-fail") else
+               "B-ndk-stubbed" if grades.get("B-ndk-stubbed") else
+               "B-ndk-shimmed" if grades.get("B-ndk-shimmed") else
+               "A-pure-compute")
+    print(json.dumps({"target": str(target), "results": results,
+                      "verdict": "berberis-load-ok" if ok else "berberis-load-fail",
+                      "grade": overall,
+                      "grade_counts": dict(grades),
+                      "ndk_stub_libs": sorted({l for r in results
+                                               for l in r.get("ndk_stub_libs", [])}),
+                      "route_hint": {
+                          "A-pure-compute": "berberis-native-candidate-then-emulator",
+                          "B-ndk-stubbed": "berberis-load-only-ndk-stubbed-then-emulator",
+                          "B-ndk-shimmed": "berberis-load-ndk-shimmed-errorpath-then-emulator",
+                          "C-load-fail": "emulator-arm-translation",
+                      }[overall],
+                      "note": "load ok != JNI_OnLoad ok; 真 OnLoad 需真 JNIEnv; "
+                              "A=纯计算可真跑 B-stubbed=NDK面零stub只load通 "
+                              "B-shimmed=NDK面有错误码shim安全降级 C=load失败; "
+                              "host_stub 计数为枚举面非调用数"},
+                     ensure_ascii=False, indent=2))
+    return 0 if ok else 1
+
+if __name__ == "__main__":
+    sys.exit(main())

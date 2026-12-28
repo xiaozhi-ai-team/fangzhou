@@ -1,0 +1,102 @@
+#!/bin/bash
+# apksim 无 docker 直跑：OCI rootfs + bwrap 沙箱（2026-12-27 spike 实测）
+# 用法: apksim-bwrap [--work DIR] <apksim 参数...>
+#   apksim-bwrap --version
+#   apksim-bwrap compat --json /work/app.apk   (APK 先放 work 目录)
+#   apksim-bwrap --shot /work/shot.png --exit-after-first-frame /work/app.apk
+# work 目录 bind 到 /work（可写）；rootfs 只读；网络默认共享宿主，
+# 不可信 APK 用 APKSIM_BWRAP_NET=none 断网（2026-12-27 22:53 实测）：
+# bwrap --unshare-net 因宿主无 CAP_NET_ADMIN 拉不起 loopback
+# （Failed RTM_NEWADDR），改走 unshare -Urn 用户+网络命名空间，
+# 在 ns 内 ip link set lo up 后再进 bwrap（bwrap 不再 unshare-net，
+# 继承已隔离的 netns）。注意：断网模式下 --control 端口宿主连不上，
+# 首帧/截图可无人值守；断网交互用 bin/apksim-interact-offline.sh
+# （interact 客户端同进隔离 netns，control 走 ns 内 loopback）。
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+R="$ROOT/runtime/apksim-spike/rootfs"
+WORK="$ROOT/runtime/apksim-spike/work-bind"
+if [[ "${APKSIM_BWRAP_NET:-}" == none && -z "${APKSIM_BWRAP_NETNS:-}" ]]; then
+  export APKSIM_BWRAP_NETNS=1
+  exec unshare -Urn sh -c 'ip link set lo up; exec "$@"' _ "$0" "$@"
+fi
+if [[ "${1:-}" == --work ]]; then WORK="$2"; shift 2; fi
+mkdir -p "$WORK" "$WORK/.apksim-tmp" "$WORK/.apksim-cache"
+NET=()
+# Network egress (2026-12-28): rootfs /etc/resolv.conf is an empty file,
+# so DNS was dead inside apksim (probe: UnknownHostException, remote
+# WebView page never loaded). Bind host resolv.conf, and mirror the
+# simulator JVM fix (bin/peter-vm linux_env): preferIPv4Stack + egress
+# proxy props + trustStore with the egress MITM CA, else direct TCP is
+# intercepted by host policy. Native WebKit gets proxy via inherited
+# *_proxy env and CA via a combined bundle bound over the rootfs one.
+# Skipped in offline (APKSIM_BWRAP_NET=none) mode: no route anyway.
+EXTRA_BINDS=()
+EXTRA_ENV=()
+if [[ "${APKSIM_BWRAP_NET:-}" != none ]]; then
+  [[ -f /etc/resolv.conf ]] && EXTRA_BINDS+=(--ro-bind /etc/resolv.conf /etc/resolv.conf)
+  TS_SRC="$ROOT/runtime/linux-apk/peter-truststore.jks"
+  CA_SRC="$ROOT/runtime/linux-apk/egress-ca.pem"
+  # Egress CA rotates between runs (2026-12-28 03:12): refresh CA +
+  # truststore first or every https fails PKIX signature check.
+  python3 "$ROOT/bin/refresh-egress-truststore.py" >&2 || true
+  JTO="-Djava.net.preferIPv4Stack=true"
+  if [[ -f "$TS_SRC" ]]; then
+    cp -u "$TS_SRC" "$WORK/.peter-truststore.jks"
+    JTO+=" -Djavax.net.ssl.trustStore=/work/.peter-truststore.jks -Djavax.net.ssl.trustStorePassword=changeit"
+  fi
+  # Direct TCP from inside the bwrap user namespace is intercepted by
+  # host policy even to the egress proxy (2026-12-28 NetProbe: CONNECT
+  # answered with the "Other TCP connections is turned off" banner,
+  # host JVM same CONNECT = 200). Loopback to a host listener works,
+  # so proxy config points at a host relay (bin/apksim-relay.py) that
+  # pipes to the egress proxy.
+  RELAY_PORT="${APKSIM_RELAY_PORT:-18766}"
+  if [[ -n "${https_proxy:-${HTTPS_PROXY:-}}" ]]; then
+    if ! (exec 3<>"/dev/tcp/127.0.0.1/$RELAY_PORT") 2>/dev/null; then
+      nohup python3 "$ROOT/bin/apksim-relay.py" "$RELAY_PORT" \
+        >>"$ROOT/logs/apksim-relay.log" 2>&1 &
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        (exec 3<>"/dev/tcp/127.0.0.1/$RELAY_PORT") 2>/dev/null && break
+        sleep 0.3
+      done
+    fi
+    JTO+=" -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=$RELAY_PORT"
+    JTO+=" -Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=$RELAY_PORT"
+    JTO+=" -Dhttp.nonProxyHosts=localhost|127.0.0.1"
+    EXTRA_ENV+=(--setenv http_proxy "http://127.0.0.1:$RELAY_PORT"
+                --setenv https_proxy "http://127.0.0.1:$RELAY_PORT"
+                --setenv HTTP_PROXY "http://127.0.0.1:$RELAY_PORT"
+                --setenv HTTPS_PROXY "http://127.0.0.1:$RELAY_PORT"
+                --setenv NO_PROXY "localhost,127.0.0.1"
+                --setenv no_proxy "localhost,127.0.0.1")
+  fi
+  EXTRA_ENV+=(--setenv JAVA_TOOL_OPTIONS "${JAVA_TOOL_OPTIONS:-} $JTO")
+  if [[ -f "$CA_SRC" && -f "$R/etc/ssl/certs/ca-certificates.crt" ]]; then
+    if [[ ! -f "$WORK/.peter-ca-bundle.crt" || "$CA_SRC" -nt "$WORK/.peter-ca-bundle.crt" ]]; then
+      cat "$R/etc/ssl/certs/ca-certificates.crt" "$CA_SRC" > "$WORK/.peter-ca-bundle.crt"
+    fi
+    EXTRA_BINDS+=(--ro-bind "$WORK/.peter-ca-bundle.crt" /etc/ssl/certs/ca-certificates.crt)
+    EXTRA_ENV+=(--setenv SSL_CERT_FILE /etc/ssl/certs/ca-certificates.crt)
+  fi
+fi
+# Optional patched apksim.jar overlay (2026-12-28, FAILOVER.md):
+# APKSIM_PATCH_JAR=/abs/path.jar mounts it over /opt/apksim/work/apksim.jar.
+# Original rootfs jar untouched; patched mtime > app.aot makes the launcher
+# skip AOT and the CDS key includes jar stat, so no stale cache shadows it.
+if [[ -n "${APKSIM_PATCH_JAR:-}" ]]; then
+  EXTRA_BINDS+=(--ro-bind "$APKSIM_PATCH_JAR" /opt/apksim/work/apksim.jar)
+fi
+# /opt/apksim/work holds jar/AOT (ro) but apksim writes tmp/<pid>
+# and cache at runtime: overlay disk binds (2026-12-27 hello 首帧).
+exec bwrap --ro-bind "$R" / --proc /proc --dev /dev --tmpfs /tmp \
+  --bind "$WORK" /work --chdir /work "${NET[@]}" \
+  --bind "$WORK/.apksim-tmp" /opt/apksim/work/tmp \
+  --bind "$WORK/.apksim-cache" /opt/apksim/work/cache \
+  "${EXTRA_BINDS[@]}" "${EXTRA_ENV[@]}" \
+  --setenv PATH /opt/apksim:/opt/apksim/scripts:/opt/java/openjdk/bin:/usr/local/bin:/usr/bin:/bin \
+  --setenv JAVA_HOME /opt/java/openjdk \
+  --setenv APKSIM_HOME /opt/apksim/work \
+  --setenv EGL_PLATFORM surfaceless \
+  --setenv HOME /tmp \
+  apksim "$@"
