@@ -13,8 +13,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SETTINGS_MARKS = ("桌面", "应用抽屉", "文件夹", "界面与外观", "手势与输入",
                   "通知角标", "备份与还原", "Nova 设置", "设置")
-ADVANCE = ("下一步", "完成", "开始使用", "开始", "跳过", "知道了", "允许", "确定",
-           "Next", "Done", "Get started", "Skip", "Finish", "Continue")
+# 跳过向导优先: 直达桌面, 比一步步走引导少踩 Compose 点击不推进的坑
+ADVANCE = ("跳过设置向导", "跳过", "下一步", "完成", "开始使用", "开始", "知道了",
+           "允许", "确定", "Skip", "Next", "Done", "Get started", "Finish", "Continue")
 WIZARD_MARKS = ("欢迎来到", "Nova启动器", "Nova 启动器", "搜索栏位置", "应用抽屉风格",
                 "图标样式", "主题", "设置向导", "Welcome")
 HOME_MARKS = ("Nova 设置",)
@@ -101,19 +102,31 @@ def find_label(ns, labels):
                     return v, n
     return None, None
 
-def tap_text(session, ns, label):
-    # 先按文字点（simulator 原生），失败再按节点 bounds 中心点坐标兜底
-    out = cmd(session, "tap", "--text", label)
-    if '"ok":true' in out or '"ok": true' in out:
-        return True
+def tap_label(session, ns, label, method):
+    # method=text: simulator 按文字点; coord: bounds 中心坐标点(原始触摸派发,
+    # 与按文字点的派发路径不同, Compose 按钮一种不推进时换另一种)
+    # bounds 为像素坐标(实况: 540x960 屏, 开始! bounds 中心 270,657 与截图同系, 无缩放)
+    if method == "text":
+        out = cmd(session, "tap", "--text", label)
+        return '"ok":true' in out or '"ok": true' in out
     for n in ns:
         b = norm_bounds(n)
         if label in str(n.get("text") or "") and b:
             x1, y1, x2, y2 = b
+            print(f"坐标点 [{label}] bounds={b} 中心={(x1+x2)//2},{(y1+y2)//2}", flush=True)
             out = cmd(session, "tap", "--x", str((x1 + x2) // 2),
                       "--y", str((y1 + y2) // 2))
             return '"ok":true' in out or '"ok": true' in out
     return False
+
+def candidates(ns, labels):
+    # 页面上实际存在的推进按钮, 按 ADVANCE 优先级去重列出
+    out = []
+    for lab in labels:
+        v, _ = find_label(ns, (lab,))
+        if v and v not in out:
+            out.append(v)
+    return out
 
 def main():
     ap = argparse.ArgumentParser()
@@ -125,6 +138,7 @@ def main():
         shot = ROOT / shot
     shot.parent.mkdir(parents=True, exist_ok=True)
     reached = False
+    prev_sig, stuck = None, 0
     for step in range(14):
         ns = nodes(args.session)
         ts = texts(ns)
@@ -134,14 +148,19 @@ def main():
         if len(hits) >= 3:
             reached = True
             break
+        sig = tuple(sorted(set(ts)))
+        stuck = stuck + 1 if sig == prev_sig else 0
+        prev_sig = sig
+        if stuck:
+            print(f"同页未推进第{stuck}次, 换策略", flush=True)
         acted = False
-        label, node = find_label(ns, ADVANCE)
-        if label:
-            acted = tap_text(args.session, ns, label)
-        if not acted:
-            label, node = find_label(ns, HOME_MARKS)
-            if label:
-                acted = tap_text(args.session, ns, label)
+        cands = candidates(ns, ADVANCE) or candidates(ns, HOME_MARKS)
+        if cands:
+            # 策略轮换: 第0轮首选按钮按文字点; 卡住后依次换坐标点/次选按钮/次选坐标点...
+            label = cands[(stuck // 2) % len(cands)]
+            method = "coord" if stuck % 2 else "text"
+            print(f"深点策略 stuck={stuck} 按钮={cands} 点[{label}] 方式={method}", flush=True)
+            acted = tap_label(args.session, ns, label, method)
         if not acted and any(any(m in t for t in ts) for m in WIZARD_MARKS):
             # 引导页按钮无文字节点时点右下角按钮区（按节点最大 bounds 推屏幕尺寸）
             bs=[b for b in (norm_bounds(n) for n in ns) if b]
