@@ -116,9 +116,15 @@ jobs:
             unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
             cd $PWD
             JAVA_HOME=$JAVA_HOME ANDROID_HOME=$ANDROID_HOME COMPOSE_PREVIEW_ROBOLECTRIC_DEPS_DIR=$COMPOSE_PREVIEW_ROBOLECTRIC_DEPS_DIR \
-            python3 bin/peter-vm linux-apk smoke --arm64-bridge off --session nova-ci-${{ strategy.job-index }} \
+            python3 bin/peter-vm linux-apk smoke --arm64-bridge off --keep --session nova-ci-${{ strategy.job-index }} \
               --extra=--qualifiers --extra=zh-rCN-w360dp-h640dp-hdpi \
               --shot artifacts/${{ matrix.apk }}.png /tmp/apk/${{ matrix.apk }}
+            echo '== 深点截图（点过引导进桌面开 Nova 设置，只警告不判失败） =='
+            timeout --signal=TERM 240 python3 bin/nova-deep-shot.py \
+              --session nova-ci-${{ strategy.job-index }} \
+              --shot artifacts/${{ matrix.apk }}-settings.png || echo '深点脚本异常（不推翻首帧判据）'
+            ls -la artifacts/
+            python3 bin/peter-vm linux-apk stop --session nova-ci-${{ strategy.job-index }} || true
           " 2>&1 | tee -a "logs/${{ matrix.apk }}-smoke.log"
           rc=$?
           echo "smoke 退出码: $rc"
