@@ -13,7 +13,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SETTINGS_MARKS = ("桌面", "应用抽屉", "文件夹", "界面与外观", "手势与输入",
                   "通知角标", "备份与还原", "Nova 设置", "设置")
-ADVANCE = ("下一步", "完成", "开始使用", "开始", "跳过", "知道了", "允许", "确定")
+ADVANCE = ("下一步", "完成", "开始使用", "开始", "跳过", "知道了", "允许", "确定",
+           "Next", "Done", "Get started", "Skip", "Finish", "Continue")
+WIZARD_MARKS = ("欢迎来到", "Nova启动器", "Nova 启动器", "搜索栏位置", "应用抽屉风格",
+                "图标样式", "主题", "设置向导", "Welcome")
 HOME_MARKS = ("Nova 设置",)
 
 def cmd(session, *rest):
@@ -36,7 +39,21 @@ def nodes(session):
         return []
 
 def texts(ns):
-    return [n.get("text", "") for n in ns if n.get("text")]
+    out=[]
+    for n in ns:
+        for k in ("text","contentDescription","content-desc","desc","label"):
+            if n.get(k): out.append(str(n[k]))
+    return out
+
+def find_label(ns, labels):
+    # 子串匹配：按钮常带箭头/空格，如「下一步 >」
+    for label in labels:
+        for n in ns:
+            for k in ("text","contentDescription","content-desc","desc","label"):
+                v=str(n.get(k) or "")
+                if v and label.lower() in v.lower():
+                    return v, n
+    return None, None
 
 def tap_text(session, ns, label):
     # 先按文字点（simulator 原生），失败再按节点 bounds 中心点坐标兜底
@@ -44,7 +61,7 @@ def tap_text(session, ns, label):
     if '"ok":true' in out or '"ok": true' in out:
         return True
     for n in ns:
-        if n.get("text") == label and n.get("bounds"):
+        if label in str(n.get("text") or "") and n.get("bounds"):
             x1, y1, x2, y2 = n["bounds"]
             out = cmd(session, "tap", "--x", str((x1 + x2) // 2),
                       "--y", str((y1 + y2) // 2))
@@ -71,15 +88,21 @@ def main():
             reached = True
             break
         acted = False
-        for label in ADVANCE:
-            if label in ts:
-                acted = tap_text(args.session, ns, label)
-                break
+        label, node = find_label(ns, ADVANCE)
+        if label:
+            acted = tap_text(args.session, ns, label)
         if not acted:
-            for label in HOME_MARKS:
-                if label in ts:
-                    acted = tap_text(args.session, ns, label)
-                    break
+            label, node = find_label(ns, HOME_MARKS)
+            if label:
+                acted = tap_text(args.session, ns, label)
+        if not acted and any(any(m in t for t in ts) for m in WIZARD_MARKS):
+            # 引导页按钮无文字节点时点右下角按钮区（按节点最大 bounds 推屏幕尺寸）
+            bs=[n["bounds"] for n in ns if n.get("bounds") and len(n["bounds"])==4]
+            if bs:
+                w=max(b[2] for b in bs); h=max(b[3] for b in bs)
+                out=cmd(args.session,"tap","--x",str(int(w*0.85)),"--y",str(int(h*0.93)))
+                acted='"ok":true' in out or '"ok": true' in out
+                print(f"引导页坐标兜底点 {int(w*0.85)},{int(h*0.93)} acted={acted}",flush=True)
         if not acted:
             print("深点无可点目标，停", flush=True)
             break
