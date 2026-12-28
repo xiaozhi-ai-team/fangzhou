@@ -8,6 +8,12 @@
 JSON 命令 {"cmd":"startActivity","intent":{"component":...}} 直拉
 com.teslacoilsw.launcher/.preferences.SettingsActivity（清单 exported=true，
 APPLICATION_PREFERENCES 入口），绕开 Compose 触摸不推进。
+直拉前先写引导完成偏好（2026-12-28 直拉被向导重定向教训）:
+NovaLauncher 门控读默认偏好 did_quickstart（smali 实查, FirstRun 完成
+时 putBoolean true; onboarding_completed 只是埋点事件名不是键）。
+simulator session 命令面有 prefs（host 分发 PrefsInspector.handle,
+op=list/get/set/remove/clear, 字段 name/key/value/type/store）,
+写完回读核验再直拉。
 直拉没到设置页才回退旧点法（点过引导进桌面开设置）。
 只警告不失败：深点没走到设置页也 exit 0，首帧硬判据不被深点拖翻；
 走到没走到看日志「深点结果」一行与截图文件。
@@ -182,6 +188,23 @@ def ensure_session(session, apk):
     print("深点 session 重启未 ready", flush=True)
     return False
 
+PREFS_NAME = "com.teslacoilsw.launcher_preferences"
+
+def write_wizard_done(session):
+    # 写 did_quickstart=true 到默认偏好, 回读核验; 失败只警告不拦直拉
+    payload = {"cmd": "prefs", "op": "set", "store": "sharedprefs",
+               "name": PREFS_NAME, "key": "did_quickstart",
+               "value": True, "type": "boolean"}
+    print(f"深点写偏好 {json.dumps(payload, ensure_ascii=False)}", flush=True)
+    cmd(session, json.dumps(payload))
+    back = {"cmd": "prefs", "op": "get", "store": "sharedprefs",
+            "name": PREFS_NAME, "key": "did_quickstart"}
+    out = cmd(session, json.dumps(back))
+    ok = "did_quickstart" in out and "true" in out.lower()
+    print(f"深点偏好回读 did_quickstart={'true坐实' if ok else '未坐实'}",
+          flush=True)
+    return ok
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--session", required=True)
@@ -194,11 +217,16 @@ def main():
         shot = ROOT / shot
     shot.parent.mkdir(parents=True, exist_ok=True)
     reached = False
+    # 先写引导完成偏好再直拉, 免被向导重定向回欢迎页
+    if ensure_session(args.session, args.apk):
+        write_wizard_done(args.session)
     # 主路: 直拉形式轮换, 每试一种探活 session, 死了重拉再试下一种
+    # session 若被直拉杀掉重拉, 数据是否保留未知, 每试前补写一次偏好
     for name, payload_obj in DIRECT_TRIES:
         if not ensure_session(args.session, args.apk):
             print(f"深点直拉[{name}] session 拉不活, 跳过", flush=True)
             continue
+        write_wizard_done(args.session)
         print(f"深点直拉[{name}] {json.dumps(payload_obj, ensure_ascii=False)}",
               flush=True)
         cmd(args.session, json.dumps(payload_obj))
