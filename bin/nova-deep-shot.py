@@ -26,6 +26,24 @@ WIZARD_MARKS = ("欢迎来到", "Nova启动器", "Nova 启动器", "搜索栏位
 HOME_MARKS = ("Nova 设置",)
 SETTINGS_COMPONENT = ("com.teslacoilsw.launcher/"
                       "com.teslacoilsw.launcher.preferences.SettingsActivity")
+LEGACY_COMPONENT = ("com.teslacoilsw.launcher/"
+                    "com.teslacoilsw.launcher.preferences.SettingsActivityLegacy")
+# 直拉形式轮换(2026-12-28 startActivity component形式 rc=1 后 session 死亡教训):
+# 每试一种先探活, 死了 ensure_session 重拉再试下一种, 不连环杀。
+DIRECT_TRIES = [
+    ("am-start", {"cmd": "am", "args": ["start", "-n", SETTINGS_COMPONENT]}),
+    ("action-prefs", {"cmd": "startActivity", "intent": {
+        "action": "android.intent.action.APPLICATION_PREFERENCES",
+        "package": "com.teslacoilsw.launcher"}}),
+    ("legacy", {"cmd": "startActivity",
+                "intent": {"component": LEGACY_COMPONENT}}),
+    ("pkg-class", {"cmd": "startActivity", "intent": {
+        "package": "com.teslacoilsw.launcher",
+        "class": "com.teslacoilsw.launcher.preferences.SettingsActivity",
+        "flags": ["FLAG_ACTIVITY_NEW_TASK"]}}),
+    ("component", {"cmd": "startActivity",
+                   "intent": {"component": SETTINGS_COMPONENT}}),
+]
 
 def cmd(session, *rest):
     p = subprocess.run(
@@ -176,18 +194,28 @@ def main():
         shot = ROOT / shot
     shot.parent.mkdir(parents=True, exist_ok=True)
     reached = False
-    # 主路: 直拉设置 Activity, 等渲染后 hierarchy 判定
-    payload = json.dumps({"cmd": "startActivity",
-                          "intent": {"component": SETTINGS_COMPONENT}})
-    print(f"深点直拉设置 {SETTINGS_COMPONENT}", flush=True)
-    cmd(args.session, payload)
-    for wait in range(4):
-        time.sleep(3)
-        ts = texts(nodes(args.session))
-        hits = [m for m in SETTINGS_MARKS if any(m in t for t in ts)]
-        print(f"深点直拉第{wait}查 节点文字: {ts[:20]} 命中: {hits}", flush=True)
-        if len(hits) >= 3:
-            reached = True
+    # 主路: 直拉形式轮换, 每试一种探活 session, 死了重拉再试下一种
+    for name, payload_obj in DIRECT_TRIES:
+        if not ensure_session(args.session, args.apk):
+            print(f"深点直拉[{name}] session 拉不活, 跳过", flush=True)
+            continue
+        print(f"深点直拉[{name}] {json.dumps(payload_obj, ensure_ascii=False)}",
+              flush=True)
+        cmd(args.session, json.dumps(payload_obj))
+        for wait in range(3):
+            time.sleep(3)
+            out_nodes = nodes(args.session)
+            ts = texts(out_nodes)
+            hits = [m for m in SETTINGS_MARKS if any(m in t for t in ts)]
+            print(f"深点直拉[{name}]第{wait}查 节点文字: {ts[:20]} 命中: {hits}",
+                  flush=True)
+            if len(hits) >= 3:
+                reached = True
+                break
+            if not out_nodes:
+                print(f"深点直拉[{name}] session 疑似死亡, 换下一种", flush=True)
+                break
+        if reached:
             break
     prev_sig, stuck = None, 0
     for step in range(14 if not reached else 0):
