@@ -9,8 +9,13 @@ JSON 命令 {"cmd":"startActivity","intent":{"component":...}} 直拉
 com.teslacoilsw.launcher/.preferences.SettingsActivity（清单 exported=true，
 APPLICATION_PREFERENCES 入口），绕开 Compose 触摸不推进。
 直拉前先写引导完成偏好（2026-12-28 直拉被向导重定向教训）:
-NovaLauncher 门控读默认偏好 did_quickstart（smali 实查, FirstRun 完成
-时 putBoolean true; onboarding_completed 只是埋点事件名不是键）。
+NovaLauncher 门控读 did_quickstart, 但偏好文件不是默认名!
+smali 全量实查(2026-12-28 did_quickstart=true 重启保留仍 FirstRun 教训):
+门控读 Lg40/h2;->a, 由 NovaAppInit 经 Lr40/o1;(Context,5) 构造,
+packed-switch case5=:pswitch_17 打开 getSharedPreferences("nova",0);
+默认名 com.teslacoilsw.launcher_preferences 只在 nova 为空且旧库
+存在时一次性迁移进 nova。写默认文件门控永远读不到。双写两文件,
+回读以 "nova" 为准。onboarding_completed 只是埋点事件名不是键。
 simulator session 命令面有 prefs（host 分发 PrefsInspector.handle,
 op=list/get/set/remove/clear, 字段 name/key/value/type/store）,
 写完回读核验再直拉。
@@ -204,24 +209,31 @@ def stop_session(session):
           f"{((p.stdout or '') + (p.stderr or ''))[-300:]}", flush=True)
     return p.returncode == 0
 
-PREFS_NAME = "com.teslacoilsw.launcher_preferences"
+# 门控实际读 "nova" 文件(见头注 smali 链); 默认名一并写防迁移面
+PREFS_NAMES = ("nova", "com.teslacoilsw.launcher_preferences")
 
 def write_wizard_done(session):
     # 写 did_quickstart=true 到默认偏好, 回读核验; 失败只警告不拦直拉
-    payload = {"cmd": "prefs", "op": "set", "store": "sharedprefs",
-               "name": PREFS_NAME, "key": "did_quickstart",
-               "value": True, "type": "boolean"}
-    print(f"深点写偏好 {json.dumps(payload, ensure_ascii=False)}", flush=True)
-    cmd(session, json.dumps(payload))
+    for name in PREFS_NAMES:
+        payload = {"cmd": "prefs", "op": "set", "store": "sharedprefs",
+                   "name": name, "key": "did_quickstart",
+                   "value": True, "type": "boolean"}
+        print(f"深点写偏好 {json.dumps(payload, ensure_ascii=False)}",
+              flush=True)
+        cmd(session, json.dumps(payload))
     return read_wizard_done(session)
 
 def read_wizard_done(session):
-    back = {"cmd": "prefs", "op": "get", "store": "sharedprefs",
-            "name": PREFS_NAME, "key": "did_quickstart"}
-    out = cmd(session, json.dumps(back))
-    ok = "did_quickstart" in out and "true" in out.lower()
-    print(f"深点偏好回读 did_quickstart={'true坐实' if ok else '未坐实'}",
-          flush=True)
+    ok = False
+    for name in PREFS_NAMES:
+        back = {"cmd": "prefs", "op": "get", "store": "sharedprefs",
+                "name": name, "key": "did_quickstart"}
+        out = cmd(session, json.dumps(back))
+        hit = "did_quickstart" in out and "true" in out.lower()
+        print(f"深点偏好回读 {name} did_quickstart="
+              f"{'true坐实' if hit else '未坐实'}", flush=True)
+        if name == "nova":
+            ok = hit
     return ok
 
 def restart_with_pref(session, apk):
