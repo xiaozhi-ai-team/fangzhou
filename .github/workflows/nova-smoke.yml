@@ -112,7 +112,8 @@ jobs:
           set -o pipefail
           # 超时分段（深点 no running session 教训）：外层 300 包住
           # smoke+深点+stop 会在深点期 TERM 掉 session; smoke 自身 300
-          # 封顶防挂起, 深点 240, 外层放宽到 900 只作总闸。
+          # 封顶防挂起, 深点 420(写偏好后重启 session 吃一轮 start),
+          # 外层放宽到 900 只作总闸。
           # session 名单一变量三处共用; 环境变量 export 给整段
           # (原只内联给 smoke, 深点 cmd 拿不到 JAVA_HOME 等)。
           SESSION=nova-ci-${{ strategy.job-index }}
@@ -125,7 +126,7 @@ jobs:
               --extra=--qualifiers --extra=zh-rCN-w360dp-h640dp-hdpi \
               --shot artifacts/${{ matrix.apk }}.png /tmp/apk/${{ matrix.apk }}
             echo '== 深点截图（直拉 Nova 设置，只警告不判失败） =='
-            timeout --signal=TERM 240 python3 bin/nova-deep-shot.py \
+            timeout --signal=TERM 420 python3 bin/nova-deep-shot.py \
               --session $SESSION --apk /tmp/apk/${{ matrix.apk }} \
               --shot artifacts/${{ matrix.apk }}-settings.png || echo '深点脚本异常（不推翻首帧判据）'
             ls -la artifacts/

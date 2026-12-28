@@ -14,6 +14,10 @@ NovaLauncher 门控读默认偏好 did_quickstart（smali 实查, FirstRun 完�
 simulator session 命令面有 prefs（host 分发 PrefsInspector.handle,
 op=list/get/set/remove/clear, 字段 name/key/value/type/store）,
 写完回读核验再直拉。
+写偏好后必须 stop/start 重启 session 再直拉（2026-12-28 教训）:
+did_quickstart 回读坐实但向导仍前台——运行中进程已把门控读进内存,
+改偏好不重启不生效。重启后先回读核数据保留: 保留则新进程启动读
+true 跳过向导; 丢了补写再重启一次封顶, 还丢只警告照直拉。
 直拉没到设置页才回退旧点法（点过引导进桌面开设置）。
 只警告不失败：深点没走到设置页也 exit 0，首帧硬判据不被深点拖翻；
 走到没走到看日志「深点结果」一行与截图文件。
@@ -169,7 +173,10 @@ def ensure_session(session, apk):
     if not apk:
         print("深点 session 已退出且无 --apk 可重启", flush=True)
         return False
-    print(f"深点 session 已退出, start 重拉 {apk}", flush=True)
+    return start_session(session, apk)
+
+def start_session(session, apk):
+    print(f"深点 start 重拉 {apk}", flush=True)
     p = subprocess.run(
         [sys.executable, str(ROOT / "bin/peter-vm"), "linux-apk", "start",
          "--arm64-bridge", "off", "--session", session,
@@ -188,6 +195,15 @@ def ensure_session(session, apk):
     print("深点 session 重启未 ready", flush=True)
     return False
 
+def stop_session(session):
+    p = subprocess.run(
+        [sys.executable, str(ROOT / "bin/peter-vm"), "linux-apk", "stop",
+         "--session", session],
+        capture_output=True, text=True, timeout=300, cwd=ROOT)
+    print(f"深点 stop rc={p.returncode} "
+          f"{((p.stdout or '') + (p.stderr or ''))[-300:]}", flush=True)
+    return p.returncode == 0
+
 PREFS_NAME = "com.teslacoilsw.launcher_preferences"
 
 def write_wizard_done(session):
@@ -197,6 +213,9 @@ def write_wizard_done(session):
                "value": True, "type": "boolean"}
     print(f"深点写偏好 {json.dumps(payload, ensure_ascii=False)}", flush=True)
     cmd(session, json.dumps(payload))
+    return read_wizard_done(session)
+
+def read_wizard_done(session):
     back = {"cmd": "prefs", "op": "get", "store": "sharedprefs",
             "name": PREFS_NAME, "key": "did_quickstart"}
     out = cmd(session, json.dumps(back))
@@ -204,6 +223,26 @@ def write_wizard_done(session):
     print(f"深点偏好回读 did_quickstart={'true坐实' if ok else '未坐实'}",
           flush=True)
     return ok
+
+def restart_with_pref(session, apk):
+    # 写偏好后重启 session 让新进程重读门控; 回读核数据保留,
+    # 丢了补写再重启一次封顶。无 apk 无法重拉时只警告返回 False。
+    if not apk:
+        print("深点无 --apk, 写偏好后无法重启 session, 照直拉", flush=True)
+        return False
+    for attempt in range(2):
+        print(f"深点写偏好后重启 session（第{attempt}次）", flush=True)
+        stop_session(session)
+        if not start_session(session, apk):
+            print("深点重启未 ready, 照直拉轮换探活", flush=True)
+            return False
+        if read_wizard_done(session):
+            print("深点重启后偏好保留坐实, 新进程应跳过向导", flush=True)
+            return True
+        print("深点重启后偏好丢失（数据未保留）, 补写", flush=True)
+        write_wizard_done(session)
+    print("深点重启两轮偏好仍未保留, 照直拉", flush=True)
+    return False
 
 def main():
     ap = argparse.ArgumentParser()
@@ -220,6 +259,7 @@ def main():
     # 先写引导完成偏好再直拉, 免被向导重定向回欢迎页
     if ensure_session(args.session, args.apk):
         write_wizard_done(args.session)
+        restart_with_pref(args.session, args.apk)
     # 主路: 直拉形式轮换, 每试一种探活 session, 死了重拉再试下一种
     # session 若被直拉杀掉重拉, 数据是否保留未知, 每试前补写一次偏好
     for name, payload_obj in DIRECT_TRIES:
