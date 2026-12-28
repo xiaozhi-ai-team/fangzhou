@@ -135,11 +135,42 @@ def candidates(ns, labels):
             out.append(v)
     return out
 
+def ensure_session(session, apk):
+    # smoke --keep 后 session 应常驻; 实测直拉首查报 no running session
+    # (daemon 已退出) 时, 用同一 session 名 start 重拉包再深点, 不空跑。
+    out = cmd(session, "hierarchy", "--flat")
+    if "no running session" not in out:
+        print("深点 session 存活", flush=True)
+        return True
+    if not apk:
+        print("深点 session 已退出且无 --apk 可重启", flush=True)
+        return False
+    print(f"深点 session 已退出, start 重拉 {apk}", flush=True)
+    p = subprocess.run(
+        [sys.executable, str(ROOT / "bin/peter-vm"), "linux-apk", "start",
+         "--arm64-bridge", "off", "--session", session,
+         "--extra=--qualifiers", "--extra=zh-rCN-w360dp-h640dp-hdpi", apk],
+        capture_output=True, text=True, timeout=600, cwd=ROOT)
+    print(f"深点 start rc={p.returncode} "
+          f"{((p.stdout or '') + (p.stderr or ''))[-500:]}", flush=True)
+    for wait in range(20):
+        out = cmd(session, "hierarchy", "--flat")
+        if '"ok":true' in out or '"ok": true' in out:
+            print(f"深点 session 重启 ready（第{wait}查）", flush=True)
+            return True
+        if "no running session" in out and wait >= 2:
+            break
+        time.sleep(5)
+    print("深点 session 重启未 ready", flush=True)
+    return False
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--session", required=True)
     ap.add_argument("--shot", required=True)
+    ap.add_argument("--apk", default="")
     args = ap.parse_args()
+    ensure_session(args.session, args.apk)
     shot = Path(args.shot)
     if not shot.is_absolute():
         shot = ROOT / shot

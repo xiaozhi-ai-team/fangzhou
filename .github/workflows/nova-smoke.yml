@@ -110,21 +110,26 @@ jobs:
           echo "APK sha256: $(sha256sum "/tmp/apk/${{ matrix.apk }}" | cut -d' ' -f1)" | tee -a "logs/${{ matrix.apk }}-smoke.log"
           start=$(date +%s)
           set -o pipefail
-          # smoke 步超时（slim9 页面状态滞后误判挂起教训）：300 秒封顶防烧额度
-          timeout --signal=TERM 300 sudo unshare -n bash -c "
+          # 超时分段（深点 no running session 教训）：外层 300 包住
+          # smoke+深点+stop 会在深点期 TERM 掉 session; smoke 自身 300
+          # 封顶防挂起, 深点 240, 外层放宽到 900 只作总闸。
+          # session 名单一变量三处共用; 环境变量 export 给整段
+          # (原只内联给 smoke, 深点 cmd 拿不到 JAVA_HOME 等)。
+          SESSION=nova-ci-${{ strategy.job-index }}
+          timeout --signal=TERM 900 sudo unshare -n bash -c "
             ip link set lo up 2>/dev/null || true
             unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
             cd $PWD
-            JAVA_HOME=$JAVA_HOME ANDROID_HOME=$ANDROID_HOME COMPOSE_PREVIEW_ROBOLECTRIC_DEPS_DIR=$COMPOSE_PREVIEW_ROBOLECTRIC_DEPS_DIR \
-            python3 bin/peter-vm linux-apk smoke --arm64-bridge off --keep --session nova-ci-${{ strategy.job-index }} \
+            export JAVA_HOME=$JAVA_HOME ANDROID_HOME=$ANDROID_HOME COMPOSE_PREVIEW_ROBOLECTRIC_DEPS_DIR=$COMPOSE_PREVIEW_ROBOLECTRIC_DEPS_DIR
+            timeout --signal=TERM 300 python3 bin/peter-vm linux-apk smoke --arm64-bridge off --keep --session $SESSION \
               --extra=--qualifiers --extra=zh-rCN-w360dp-h640dp-hdpi \
               --shot artifacts/${{ matrix.apk }}.png /tmp/apk/${{ matrix.apk }}
-            echo '== 深点截图（点过引导进桌面开 Nova 设置，只警告不判失败） =='
+            echo '== 深点截图（直拉 Nova 设置，只警告不判失败） =='
             timeout --signal=TERM 240 python3 bin/nova-deep-shot.py \
-              --session nova-ci-${{ strategy.job-index }} \
+              --session $SESSION --apk /tmp/apk/${{ matrix.apk }} \
               --shot artifacts/${{ matrix.apk }}-settings.png || echo '深点脚本异常（不推翻首帧判据）'
             ls -la artifacts/
-            python3 bin/peter-vm linux-apk stop --session nova-ci-${{ strategy.job-index }} || true
+            python3 bin/peter-vm linux-apk stop --session $SESSION || true
           " 2>&1 | tee -a "logs/${{ matrix.apk }}-smoke.log"
           rc=$?
           echo "smoke 退出码: $rc"
