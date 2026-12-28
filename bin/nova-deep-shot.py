@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""Nova 深点截图：smoke --keep 后点过引导进桌面，打开 Nova 设置截一图。
+"""Nova 深点截图：smoke --keep 后直拉 Nova 设置 Activity 截一图。
 
 用法: nova-deep-shot.py --session NAME --shot artifacts/xxx-settings.png
-经 peter-vm linux-apk cmd 透传 simulator session 命令
-（hierarchy --flat / tap --text / tap --x --y / screenshot --path）。
+经 peter-vm linux-apk cmd 透传 simulator session 命令。
+主路（2026-12-28 slim12 四种点法引导页都不推进后改）: simulator 控制
+通道支持 startActivity（--help 明说 start activities and services），
+JSON 命令 {"cmd":"startActivity","intent":{"component":...}} 直拉
+com.teslacoilsw.launcher/.preferences.SettingsActivity（清单 exported=true，
+APPLICATION_PREFERENCES 入口），绕开 Compose 触摸不推进。
+直拉没到设置页才回退旧点法（点过引导进桌面开设置）。
 只警告不失败：深点没走到设置页也 exit 0，首帧硬判据不被深点拖翻；
 走到没走到看日志「深点结果」一行与截图文件。
 """
@@ -19,6 +24,8 @@ ADVANCE = ("跳过设置向导", "跳过", "下一步", "完成", "开始使用"
 WIZARD_MARKS = ("欢迎来到", "Nova启动器", "Nova 启动器", "搜索栏位置", "应用抽屉风格",
                 "图标样式", "主题", "设置向导", "Welcome")
 HOME_MARKS = ("Nova 设置",)
+SETTINGS_COMPONENT = ("com.teslacoilsw.launcher/"
+                      "com.teslacoilsw.launcher.preferences.SettingsActivity")
 
 def cmd(session, *rest):
     p = subprocess.run(
@@ -138,8 +145,21 @@ def main():
         shot = ROOT / shot
     shot.parent.mkdir(parents=True, exist_ok=True)
     reached = False
+    # 主路: 直拉设置 Activity, 等渲染后 hierarchy 判定
+    payload = json.dumps({"cmd": "startActivity",
+                          "intent": {"component": SETTINGS_COMPONENT}})
+    print(f"深点直拉设置 {SETTINGS_COMPONENT}", flush=True)
+    cmd(args.session, payload)
+    for wait in range(4):
+        time.sleep(3)
+        ts = texts(nodes(args.session))
+        hits = [m for m in SETTINGS_MARKS if any(m in t for t in ts)]
+        print(f"深点直拉第{wait}查 节点文字: {ts[:20]} 命中: {hits}", flush=True)
+        if len(hits) >= 3:
+            reached = True
+            break
     prev_sig, stuck = None, 0
-    for step in range(14):
+    for step in range(14 if not reached else 0):
         ns = nodes(args.session)
         ts = texts(ns)
         print(f"深点第{step}步 节点文字: {ts[:20]}", flush=True)
