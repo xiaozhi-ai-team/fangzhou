@@ -34,13 +34,14 @@ did_quickstart。true 保留仍向导说明 prefs 写入面与 app 读取面可�
 不一致, 或重启 start 又走 Handler 旧任务。改法: 写偏好重启后先
 直拉 NovaLauncher 桌面组件（绕 Handler 入口）, 查 hierarchy 非向导
 再直拉设置; 桌面仍向导也照直拉设置并日志坐实。
-桌面已立设置未到新路（2026-12-28 component-home 进桌面、设置直拉
-各形式全败教训）: 桌面立住后第一手就用与 component-home 同形的
-component 形式直拉 SettingsActivity（不补写偏好不探活重启, 免把已立
-桌面折腾掉）; 不到再长按桌面空白出菜单点「设置」（simulator JSON
-longPress {x,y,durationMs}, host jar Session 命令面实证）, 再上滑
-抽屉点「Nova 设置」图标（JSON swipe {x1,y1,x2,y2,durationMs}）,
-最后才轮换其余直拉形式与旧点法。
+桌面已立顺序（2026-12-28 直拉杀 session 教训定版）: 桌面立住后
+先走不杀 session 的路——上滑抽屉三路（搜索 Nova 设置/长按 Nova
+Launcher 图标菜单/点图标, JSON swipe {x1,y1,x2,y2,durationMs}）,
+再长按桌面空白出菜单点「设置」（simulator JSON longPress
+{x,y,durationMs}, host jar Session 命令面实证; 抽屉可能弄乱桌面,
+长按前先重新立桌面）, 再无 component 的安全直拉与旧点法,
+杀 session 的 component 直拉形式全部放最后垫底——先试它会把
+session 弄死, 后面抽屉/长按全没机会跑。
 直拉没到设置页才回退旧点法（点过引导进桌面开设置）。
 只警告不失败：深点没走到设置页也 exit 0，首帧硬判据不被深点拖翻；
 走到没走到看日志「深点结果」一行与截图文件。
@@ -115,6 +116,12 @@ DIRECT_TRIES = [
     ("component", {"cmd": "startActivity",
                    "intent": {"component": SETTINGS_COMPONENT}}),
 ]
+# 安全/杀 session 分档: 无 component 的 pkg-* 不杀 session 可先试;
+# 带 component 的 legacy/component-* 实测杀 session, 必须放全流程最后
+SAFE_DIRECT_TRIES = [t for t in DIRECT_TRIES
+                     if "component" not in t[1]["intent"]]
+KILL_DIRECT_TRIES = [t for t in DIRECT_TRIES
+                     if "component" in t[1]["intent"]]
 # 壁纸页判定词: destination 未生效落壁纸选择器时出现, 设置判定须排除
 WALLPAPER_MARKS = ("设置壁纸", "壁纸选择", "选择壁纸", "主题与壁纸")
 # 长按桌面菜单判定词: 菜单项出现任一即菜单已出(设置项另点)
@@ -558,18 +565,17 @@ def main():
     if ensure_session(args.session, args.apk):
         home_up = direct_home(args.session, args.apk)
     if home_up:
-        # 桌面已立: 第一手 component 形式直拉设置(与 component-home 同形),
-        # 不补写偏好不探活重启, 免折腾掉已立桌面; 不到走长按菜单/抽屉新路
-        reached = try_direct(args.session, *DIRECT_TRIES[0])
-        if not reached:
-            reached = long_press_menu(args.session)
+        # 桌面已立顺序定版: 先抽屉三路, 再长按菜单, 杀 session 直拉垫底
+        # (先直拉会弄死 session, 抽屉/长按全没机会跑)
+        print("深点顺序: 桌面已立, 先抽屉三路", flush=True)
+        reached = drawer_route(args.session)
         if not reached and ensure_session(args.session, args.apk):
-            # 长按可能把桌面弄乱, 抽屉前先 component-home 重新立桌面
+            # 抽屉可能把桌面弄乱, 长按前先重新立桌面
+            print("深点顺序: 抽屉未到, 重新立桌面走长按菜单", flush=True)
             direct_home(args.session, args.apk)
-            reached = drawer_route(args.session)
-    # 主路: 其余直拉形式轮换, 每试一种探活 session, 死了重拉再试下一种
-    # session 若被直拉杀掉重拉, 数据是否保留未知, 每试前补写一次偏好
-    for name, payload_obj in (DIRECT_TRIES[1:] if home_up else DIRECT_TRIES):
+            reached = long_press_menu(args.session)
+    # 安全直拉(无 component 不杀 session): 每试一种探活, 每试前补写偏好
+    for name, payload_obj in SAFE_DIRECT_TRIES:
         if reached:
             break
         if not ensure_session(args.session, args.apk):
@@ -612,6 +618,17 @@ def main():
             print("深点无可点目标，停", flush=True)
             break
         time.sleep(3)
+    # 杀 session 的 component 直拉放全流程最后: 前面抽屉/长按/安全直拉/
+    # 旧点法全试完才轮到它, 每试一种探活重拉+补写偏好, 不连环杀
+    for name, payload_obj in KILL_DIRECT_TRIES:
+        if reached:
+            break
+        if not ensure_session(args.session, args.apk):
+            print(f"深点直拉[{name}] session 拉不活, 跳过", flush=True)
+            continue
+        print(f"深点顺序: 杀session直拉垫底试[{name}]", flush=True)
+        write_wizard_done(args.session)
+        reached = try_direct(args.session, name, payload_obj)
     cmd(args.session, "screenshot", "--path", str(shot))
     size = shot.stat().st_size if shot.exists() else 0
     print(f"深点结果: 设置页={'到' if reached else '未到'} "
