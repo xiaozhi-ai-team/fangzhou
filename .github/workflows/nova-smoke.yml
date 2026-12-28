@@ -91,6 +91,11 @@ jobs:
         run: |
           gh release download "${{ inputs.release_tag }}" --pattern "${{ matrix.apk }}" --dir /tmp/apk
           ls -la /tmp/apk
+          # 坐实云端跑的是哪个包（slim3 同堆栈复现疑资产未更新教训）：
+          # 每次重建大小可相同，必须打印 sha256 与字节数与本地产物对账。
+          echo "APK 文件: ${{ matrix.apk }}"
+          echo "APK 字节: $(stat -c%s "/tmp/apk/${{ matrix.apk }}")"
+          echo "APK sha256: $(sha256sum "/tmp/apk/${{ matrix.apk }}" | cut -d' ' -f1)"
       - name: 断网跑 smoke 并计时（简中界面）
         run: |
           set -x
@@ -100,6 +105,9 @@ jobs:
           export ANDROID_HOME=$PWD/runtime/android-sdk
           export COMPOSE_PREVIEW_ROBOLECTRIC_DEPS_DIR=$PWD/runtime/linux-apk/robolectric-deps
           free -m
+          echo "APK 文件: ${{ matrix.apk }}" | tee "logs/${{ matrix.apk }}-smoke.log"
+          echo "APK 字节: $(stat -c%s "/tmp/apk/${{ matrix.apk }}")" | tee -a "logs/${{ matrix.apk }}-smoke.log"
+          echo "APK sha256: $(sha256sum "/tmp/apk/${{ matrix.apk }}" | cut -d' ' -f1)" | tee -a "logs/${{ matrix.apk }}-smoke.log"
           start=$(date +%s)
           set -o pipefail
           sudo unshare -n bash -c "
@@ -110,7 +118,7 @@ jobs:
             python3 bin/peter-vm linux-apk smoke --arm64-bridge off --session nova-ci-${{ strategy.job-index }} \
               --extra=--qualifiers --extra=zh-rCN-w360dp-h640dp-hdpi \
               --shot artifacts/${{ matrix.apk }}.png /tmp/apk/${{ matrix.apk }}
-          " 2>&1 | tee "logs/${{ matrix.apk }}-smoke.log"
+          " 2>&1 | tee -a "logs/${{ matrix.apk }}-smoke.log"
           rc=$?
           echo "smoke 退出码: $rc"
           echo "总耗时 $(( $(date +%s) - start )) 秒"
