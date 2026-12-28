@@ -1,8 +1,9 @@
 name: nova-smoke
-# 方舟直跑线在 GitHub Actions 上跑 Nova 包 smoke，测云端效率。
+# 方舟直跑线在 GitHub Actions 上跑 Nova 包 smoke（默认走云端，本地只应急）。
 # Nova APK 不进仓（43MB 第三方改版包）：手动触发时从本仓 Release 资产下载。
 # 用法：先建一个 Release（如 tag nova-test），把 Nova APK 作为资产上传，
-# 触发时填 tag 与资产文件名。私有仓 Release 资产仅仓内成员可见。
+# 触发时填 tag 与资产文件名；多个包用逗号分隔，matrix 并行跑。
+# 私有仓 Release 资产仅仓内成员可见。
 on:
   workflow_dispatch:
     inputs:
@@ -11,13 +12,33 @@ on:
         required: true
         default: "nova-test"
       apk_asset:
-        description: "Release 资产文件名"
+        description: "Release 资产文件名（多个用逗号分隔，并行跑）"
         required: true
         default: "Nova-9.0.7-slim2-amplitude-apm-removed.apk"
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      apks: ${{ steps.parse.outputs.apks }}
+    steps:
+      - id: parse
+        env:
+          APK_ASSET: ${{ inputs.apk_asset }}
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, os
+          apks = [a.strip() for a in os.environ["APK_ASSET"].split(",") if a.strip()]
+          assert apks, "apk_asset 为空"
+          print("apks=" + json.dumps(apks))
+          EOF
   smoke:
+    needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        apk: ${{ fromJSON(needs.prepare.outputs.apks) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -26,21 +47,34 @@ jobs:
           java-version: "21"
       - name: 机器与内存
         run: |
+          echo "包: ${{ matrix.apk }}"
           nproc; free -m; df -h . | tail -1
-      - name: 下载直跑线资产（官方源）
+      - name: 资产缓存（simulator/platform-36/android-all 原始下载件）
+        id: asset-cache
+        uses: actions/cache@v4
+        with:
+          path: .ci-cache
+          key: fangzhou-assets-sim1.31.0-platform36_r02-robolectric16-13921718-2-i7-v1
+      - name: 下载直跑线资产（官方源，缓存命中跳过）
+        if: steps.asset-cache.outputs.cache-hit != 'true'
         run: |
           set -eux
-          mkdir -p runtime/linux-apk runtime/android-sdk/platforms
-          curl -sL -o /tmp/sim.tar.gz https://github.com/yschimke/android-simulator/releases/download/v1.31.0/android-simulator-1.31.0.tar.gz
-          curl -sL -o /tmp/sim.tar.gz.sha256 https://github.com/yschimke/android-simulator/releases/download/v1.31.0/android-simulator-1.31.0.tar.gz.sha256
-          (cd /tmp && sha256sum -c sim.tar.gz.sha256) || echo "sha256 文件格式不符，跳过校验（人工核对）"
-          tar -xzf /tmp/sim.tar.gz -C runtime/linux-apk
-          curl -sL -o /tmp/platform36.zip https://dl.google.com/android/repository/platform-36_r02.zip
-          unzip -q /tmp/platform36.zip -d /tmp/platform36
-          mv /tmp/platform36/android-36 runtime/android-sdk/platforms/android-36 2>/dev/null || mv /tmp/platform36/* runtime/android-sdk/platforms/android-36
-          mkdir -p runtime/linux-apk/robolectric-deps
+          mkdir -p .ci-cache
+          curl -sL -o .ci-cache/sim.tar.gz https://github.com/yschimke/android-simulator/releases/download/v1.31.0/android-simulator-1.31.0.tar.gz
+          curl -sL -o .ci-cache/sim.tar.gz.sha256 https://github.com/yschimke/android-simulator/releases/download/v1.31.0/android-simulator-1.31.0.tar.gz.sha256
+          (cd .ci-cache && sha256sum -c sim.tar.gz.sha256) || echo "sha256 文件格式不符，跳过校验（人工核对）"
+          curl -sL -o .ci-cache/platform36.zip https://dl.google.com/android/repository/platform-36_r02.zip
           base=https://maven-central.storage-download.googleapis.com/maven2/org/robolectric/android-all-instrumented/16-robolectric-13921718-2-i7
-          curl -sL -o runtime/linux-apk/robolectric-deps/android-all-instrumented-16-robolectric-13921718-2-i7.jar $base/android-all-instrumented-16-robolectric-13921718-2-i7.jar
+          curl -sL -o .ci-cache/android-all-instrumented-16-robolectric-13921718-2-i7.jar $base/android-all-instrumented-16-robolectric-13921718-2-i7.jar
+          ls -la .ci-cache
+      - name: 解包直跑线资产
+        run: |
+          set -eux
+          mkdir -p runtime/linux-apk runtime/android-sdk/platforms runtime/linux-apk/robolectric-deps
+          tar -xzf .ci-cache/sim.tar.gz -C runtime/linux-apk
+          unzip -q .ci-cache/platform36.zip -d /tmp/platform36
+          mv /tmp/platform36/android-36 runtime/android-sdk/platforms/android-36 2>/dev/null || mv /tmp/platform36/* runtime/android-sdk/platforms/android-36
+          cp .ci-cache/android-all-instrumented-16-robolectric-13921718-2-i7.jar runtime/linux-apk/robolectric-deps/
           ls -la runtime/linux-apk runtime/android-sdk/platforms
       - name: 打小智迭代补丁（ShadowLauncherApps 缺口）
         run: |
@@ -55,9 +89,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download "${{ inputs.release_tag }}" --pattern "${{ inputs.apk_asset }}" --dir /tmp/apk
+          gh release download "${{ inputs.release_tag }}" --pattern "${{ matrix.apk }}" --dir /tmp/apk
           ls -la /tmp/apk
-      - name: 断网跑 smoke 并计时
+      - name: 断网跑 smoke 并计时（简中界面）
         run: |
           set -x
           mkdir -p artifacts logs
@@ -67,22 +101,34 @@ jobs:
           export COMPOSE_PREVIEW_ROBOLECTRIC_DEPS_DIR=$PWD/runtime/linux-apk/robolectric-deps
           free -m
           start=$(date +%s)
+          set -o pipefail
           sudo unshare -n bash -c "
             ip link set lo up 2>/dev/null || true
             unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
             cd $PWD
             JAVA_HOME=$JAVA_HOME ANDROID_HOME=$ANDROID_HOME COMPOSE_PREVIEW_ROBOLECTRIC_DEPS_DIR=$COMPOSE_PREVIEW_ROBOLECTRIC_DEPS_DIR \
-            python3 bin/peter-vm linux-apk smoke --arm64-bridge off --session nova-ci \
-              --shot artifacts/nova-ci.png /tmp/apk/${{ inputs.apk_asset }}
-          " 2>&1 | tee logs/nova-ci-smoke.log
+            python3 bin/peter-vm linux-apk smoke --arm64-bridge off --session nova-ci-${{ strategy.job-index }} \
+              --extra=--qualifiers --extra=zh-rCN-w360dp-h640dp-hdpi \
+              --shot artifacts/${{ matrix.apk }}.png /tmp/apk/${{ matrix.apk }}
+          " 2>&1 | tee "logs/${{ matrix.apk }}-smoke.log"
+          rc=$?
+          echo "smoke 退出码: $rc"
           echo "总耗时 $(( $(date +%s) - start )) 秒"
-          ls -la artifacts/ || true
+          echo "FATAL 计数: $(grep -c 'FATAL' "logs/${{ matrix.apk }}-smoke.log" || true)"
+          if [ -f "artifacts/${{ matrix.apk }}.png" ]; then
+            echo "截图字节: $(stat -c%s "artifacts/${{ matrix.apk }}.png")"
+          else
+            echo "截图缺失"
+          fi
+          ls -la artifacts/ logs/ || true
           free -m
-      - name: 上传截图与日志
+          exit $rc
+      - name: 上传截图与日志（失败也上传）
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: nova-smoke-result
+          name: nova-smoke-${{ matrix.apk }}
           path: |
             artifacts/
             logs/
+          if-no-files-found: warn
