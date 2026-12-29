@@ -1,0 +1,52 @@
+name: emulator-smoke
+# 真 emulator 线：GitHub Actions 上起安卓虚拟机（真 ART），安装包、真启动、
+# 抓 logcat 与截图。方舟直跑线不做 ART 校验、假过教训（slim26-32）后补此线。
+# 用法同 nova-smoke：包先传 Release 资产，触发时填 tag 与资产文件名。
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "放 APK 的 Release tag"
+        required: true
+        default: "nova-test"
+      apk_asset:
+        description: "Release 资产文件名"
+        required: true
+jobs:
+  emulator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: 下载包（Release 资产）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/apk
+          gh release download "${{ inputs.release_tag }}" --pattern "${{ inputs.apk_asset }}" --dir /tmp/apk
+          ls -la /tmp/apk
+          echo "APK 字节: $(stat -c%s "/tmp/apk/${{ inputs.apk_asset }}")"
+          echo "APK sha256: $(sha256sum "/tmp/apk/${{ inputs.apk_asset }}" | cut -d' ' -f1)"
+      - name: 开 KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: 真 emulator 启动验收
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          script: bash bin/emulator-smoke.sh "/tmp/apk/${{ inputs.apk_asset }}"
+      - name: 上传日志与截图
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-smoke-${{ inputs.apk_asset }}
+          path: |
+            logs/
+            artifacts/
+          if-no-files-found: warn
