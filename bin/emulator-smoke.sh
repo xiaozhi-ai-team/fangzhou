@@ -70,7 +70,65 @@ adb exec-out cat /sdcard/ui2.xml > logs/ui-desktop.xml 2>/dev/null || true
 adb logcat -d > logs/logcat-desktop.txt || true
 adb logcat -b crash -d > logs/logcat-crash-desktop.txt || true
 grep -E "FATAL EXCEPTION|AndroidRuntime|VerifyError|NullPointerException|LoaderTask|Process: $PKG" logs/logcat-desktop.txt | head -40 | tee -a "$LOG" || true
+# 深点段 (slim52 起): 桌面活着不等于深处不崩 (总督真机一堆 bug 打不开)。
+# 设置七路由直拉 + 上滑抽屉 + 左滑负一屏 + 长按桌面, 每步截图/UI/崩溃三查。
+# 深点失败单独标 DEEP-FAIL 并计入总 FAIL, 堆栈打印供定位逐个修。
+DEEPFAIL=0
+WM=$(adb shell wm size 2>/dev/null | tr -d '\r' | grep -oE '[0-9]+x[0-9]+' | tail -1 || true)
+SW=${WM%x*}; SH=${WM#*x}
+[ -z "${SW:-}" ] && SW=1080; [ -z "${SH:-}" ] && SH=2400
+echo "deep: screen ${SW}x${SH}" | tee -a "$LOG"
+deep_check() {
+  # $1=名字; 调用前已执行动作并 sleep
+  local NAME="$1"
+  local DPID DTOP
+  DPID=$(adb shell pidof "$PKG" | tr -d '\r' || true)
+  DTOP=$(adb shell dumpsys activity activities 2>/dev/null | grep -E "topResumedActivity" | head -1 | tr -d '\r' || true)
+  adb exec-out screencap -p > "artifacts/deep-${NAME}.png" || true
+  adb shell uiautomator dump "/sdcard/ui-${NAME}.xml" >/dev/null 2>&1 || true
+  adb exec-out cat "/sdcard/ui-${NAME}.xml" > "logs/ui-deep-${NAME}.xml" 2>/dev/null || true
+  adb logcat -b crash -d > "logs/logcat-crash-deep-${NAME}.txt" || true
+  echo "deep[$NAME] pid=${DPID:-none} top=$DTOP shot=$(stat -c%s "artifacts/deep-${NAME}.png" 2>/dev/null || echo 0)" | tee -a "$LOG"
+  if [ -z "${DPID}" ]; then echo "DEEP-FAIL[$NAME]: 进程死亡" | tee -a "$LOG"; DEEPFAIL=1; fi
+  if [ -s "logs/ui-deep-${NAME}.xml" ] && grep -qiE "keeps stopping|has stopped|isn.t responding|已停止运行|屡次停止|无响应" "logs/ui-deep-${NAME}.xml"; then
+    echo "DEEP-FAIL[$NAME]: 崩溃/无响应弹窗" | tee -a "$LOG"; DEEPFAIL=1
+  fi
+  if [ -s "logs/logcat-crash-deep-${NAME}.txt" ] && grep -q "FATAL EXCEPTION" "logs/logcat-crash-deep-${NAME}.txt" && grep -A2 "FATAL EXCEPTION" "logs/logcat-crash-deep-${NAME}.txt" | grep -q "$PKG"; then
+    echo "DEEP-FAIL[$NAME]: crash 缓冲本包 FATAL" | tee -a "$LOG"
+    grep -A18 "FATAL EXCEPTION" "logs/logcat-crash-deep-${NAME}.txt" | head -22 | tee -a "$LOG" || true
+    DEEPFAIL=1
+  fi
+  adb logcat -b crash -c || true
+}
+# 设置七路由 (destination 白名单实查 SettingsActivity)
+for DEST in Desktop Drawer Dock Gesture LookFeel FeedPage SearchBar; do
+  adb shell am start -n "$PKG/com.teslacoilsw.launcher.preferences.SettingsActivity" --es destination "$DEST" >/dev/null 2>&1 || true
+  sleep 4
+  deep_check "settings-${DEST}"
+  adb shell input keyevent 4 || true; sleep 1
+done
+# 回桌面
+adb shell am start -a android.intent.action.MAIN -c android.intent.category.HOME -n "$PKG/com.teslacoilsw.launcher.NovaLauncher" >/dev/null 2>&1 || true
+sleep 4
+# 上滑抽屉 (不应弹键盘, slim43)
+adb shell input swipe $((SW/2)) $((SH*3/4)) $((SW/2)) $((SH/4)) 300 || true
+sleep 4
+deep_check "drawer"
+adb shell input keyevent 4 || true; sleep 2
+# 左滑负一屏 (左边缘右滑开 feed overlay, 再左滑关)
+adb shell input swipe 10 $((SH/2)) $((SW*3/4)) $((SH/2)) 300 || true
+sleep 4
+deep_check "minusone"
+adb shell input swipe $((SW*3/4)) $((SH/2)) 10 $((SH/2)) 300 || true
+sleep 2
+# 长按桌面空白 (编辑/壁纸/小部件菜单)
+adb shell input swipe $((SW/2)) $((SH/3)) $((SW/2)) $((SH/3)) 900 || true
+sleep 4
+deep_check "longpress"
+adb shell input keyevent 4 || true; sleep 1
+echo "deep segment DEEPFAIL=$DEEPFAIL" | tee -a "$LOG"
 FAIL=0
+if [ "$DEEPFAIL" -ne 0 ]; then echo "FAIL: 深点段有崩溃 (见 DEEP-FAIL)" | tee -a "$LOG"; FAIL=1; fi
 if [ -z "${PID2}" ]; then echo "FAIL: 进程未存活" | tee -a "$LOG"; FAIL=1; fi
 if [ -z "${PID3}" ]; then echo "FAIL: 桌面复跑进程未存活" | tee -a "$LOG"; FAIL=1; fi
 case "$TOP" in
