@@ -31,8 +31,39 @@ echo "截图字节: $(stat -c%s artifacts/emulator-screen.png 2>/dev/null || ech
 adb logcat -d > logs/logcat.txt || true
 echo "--- logcat 崩溃摘录 ---" | tee -a "$LOG"
 grep -E "FATAL EXCEPTION|AndroidRuntime|VerifyError|Process: $PKG" logs/logcat.txt | head -40 | tee -a "$LOG" || true
+# slim38: 首跑页正常不等于桌面正常。预置 did_quickstart 后复跑桌面路径
+# (真机空白壁纸即此路径; alpha 恢复靠 bindWorkspace B 回调)。
+echo "--- preset did_quickstart, relaunch desktop ---" | tee -a "$LOG"
+adb shell am force-stop "$PKG" || true
+adb root 2>&1 | tee -a "$LOG" || true
+adb wait-for-device
+adb shell "mkdir -p /data/data/$PKG/shared_prefs" || true
+printf '%s' '<?xml version="1.0" encoding="utf-8" standalone="yes" ?><map><boolean name="did_quickstart" value="true" /></map>' \
+  | adb shell "cat > /data/data/$PKG/shared_prefs/nova.xml" || true
+adb shell "chown \$(stat -c %u:%g /data/data/$PKG) /data/data/$PKG/shared_prefs/nova.xml; chmod 660 /data/data/$PKG/shared_prefs/nova.xml; cat /data/data/$PKG/shared_prefs/nova.xml" 2>&1 | tee -a "$LOG" || true
+adb logcat -c || true
+adb shell am start -a android.intent.action.MAIN -c android.intent.category.HOME -n "$PKG/com.teslacoilsw.launcher.NovaLauncher" 2>&1 | tee -a "$LOG"
+sleep 12
+PID3=$(adb shell pidof "$PKG" | tr -d '\r' || true)
+echo "pid after desktop relaunch: ${PID3:-none}" | tee -a "$LOG"
+TOP=$(adb shell dumpsys activity activities 2>/dev/null | grep -E "topResumedActivity" | head -1 | tr -d '\r' || true)
+echo "desktop topResumedActivity: $TOP" | tee -a "$LOG"
+adb exec-out screencap -p > artifacts/emulator-desktop.png || true
+echo "桌面截图字节: $(stat -c%s artifacts/emulator-desktop.png 2>/dev/null || echo 0)" | tee -a "$LOG"
+adb logcat -d > logs/logcat-desktop.txt || true
+grep -E "FATAL EXCEPTION|AndroidRuntime|VerifyError|NullPointerException|LoaderTask|Process: $PKG" logs/logcat-desktop.txt | head -40 | tee -a "$LOG" || true
 FAIL=0
 if [ -z "${PID2}" ]; then echo "FAIL: 进程未存活" | tee -a "$LOG"; FAIL=1; fi
+if [ -z "${PID3}" ]; then echo "FAIL: 桌面复跑进程未存活" | tee -a "$LOG"; FAIL=1; fi
+case "$TOP" in
+  *NovaLauncher*) echo "桌面 前台=NovaLauncher OK" | tee -a "$LOG" ;;
+  *) echo "FAIL: 桌面复跑前台不是 NovaLauncher" | tee -a "$LOG"; FAIL=1 ;;
+esac
+if grep -q "FATAL EXCEPTION" logs/logcat-desktop.txt && grep -A2 "FATAL EXCEPTION" logs/logcat-desktop.txt | grep -q "$PKG"; then
+  echo "FAIL: 桌面复跑 logcat 有本包 FATAL EXCEPTION" | tee -a "$LOG"; FAIL=1
+fi
+DSHOT=$(stat -c%s artifacts/emulator-desktop.png 2>/dev/null || echo 0)
+if [ "$DSHOT" -le 10240 ]; then echo "FAIL: 桌面截图过小 $DSHOT" | tee -a "$LOG"; FAIL=1; fi
 if grep -q "FATAL EXCEPTION" logs/logcat.txt && grep -A2 "FATAL EXCEPTION" logs/logcat.txt | grep -q "$PKG"; then
   echo "FAIL: logcat 有本包 FATAL EXCEPTION" | tee -a "$LOG"; FAIL=1
 fi
