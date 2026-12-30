@@ -12,7 +12,11 @@ echo "APK 字节: $(stat -c%s "$APK")" | tee -a "$LOG"
 echo "APK sha256: $(sha256sum "$APK" | cut -d' ' -f1)" | tee -a "$LOG"
 adb wait-for-device
 adb shell getprop ro.build.version.release | tee -a "$LOG"
+# slim45 假过教训: 默认 logcat 缓冲被 GMS 噪音冲轮转, FATAL 行丢失,
+# 截图是 "Hero keeps stopping" 弹窗却判 PASS。加大缓冲 + 单抓 crash 缓冲。
+adb logcat -G 16M || true
 adb logcat -c || true
+adb logcat -b crash -c || true
 echo "--- install ---" | tee -a "$LOG"
 adb install -r "$APK" 2>&1 | tee -a "$LOG"
 echo "--- launch (monkey LAUNCHER, 等价点图标) ---" | tee -a "$LOG"
@@ -25,10 +29,15 @@ adb shell am start -a android.intent.action.MAIN -c android.intent.category.HOME
 sleep 8
 PID2=$(adb shell pidof "$PKG" | tr -d '\r' || true)
 echo "pid after HOME: ${PID2:-none}" | tee -a "$LOG"
-adb shell dumpsys activity activities 2>/dev/null | grep -E "topResumedActivity|ResumedActivity" | head -5 | tee -a "$LOG" || true
+TOP1=$(adb shell dumpsys activity activities 2>/dev/null | grep -E "topResumedActivity" | head -1 | tr -d '\r' || true)
+echo "topResumedActivity: $TOP1" | tee -a "$LOG"
 adb exec-out screencap -p > artifacts/emulator-screen.png || true
 echo "截图字节: $(stat -c%s artifacts/emulator-screen.png 2>/dev/null || echo 0)" | tee -a "$LOG"
+# 崩溃弹窗检测: uiautomator dump 抓当前窗口文本 (keeps stopping 等)
+adb shell uiautomator dump /sdcard/ui1.xml >/dev/null 2>&1 || true
+adb exec-out cat /sdcard/ui1.xml > logs/ui-screen.xml 2>/dev/null || true
 adb logcat -d > logs/logcat.txt || true
+adb logcat -b crash -d > logs/logcat-crash.txt || true
 echo "--- logcat 崩溃摘录 ---" | tee -a "$LOG"
 grep -E "FATAL EXCEPTION|AndroidRuntime|VerifyError|Process: $PKG" logs/logcat.txt | head -40 | tee -a "$LOG" || true
 # slim38: 首跑页正常不等于桌面正常。预置 did_quickstart 后复跑桌面路径
@@ -45,7 +54,9 @@ adb shell "chown \$(stat -c %u:%g /data/data/$PKG) /data/data/$PKG/shared_prefs/
 # and desktop never actually verified (slim38/39 desktop segment)
 adb shell cmd role add-role-holder android.app.role.HOME "$PKG" 2>&1 | tee -a "$LOG" || true
 adb shell cmd package set-home-activity "$PKG/com.teslacoilsw.launcher.NovaLauncher" 2>&1 | tee -a "$LOG" || true
+adb logcat -G 16M || true
 adb logcat -c || true
+adb logcat -b crash -c || true
 adb shell am start -a android.intent.action.MAIN -c android.intent.category.HOME -n "$PKG/com.teslacoilsw.launcher.NovaLauncher" 2>&1 | tee -a "$LOG"
 sleep 12
 PID3=$(adb shell pidof "$PKG" | tr -d '\r' || true)
@@ -54,7 +65,10 @@ TOP=$(adb shell dumpsys activity activities 2>/dev/null | grep -E "topResumedAct
 echo "desktop topResumedActivity: $TOP" | tee -a "$LOG"
 adb exec-out screencap -p > artifacts/emulator-desktop.png || true
 echo "桌面截图字节: $(stat -c%s artifacts/emulator-desktop.png 2>/dev/null || echo 0)" | tee -a "$LOG"
+adb shell uiautomator dump /sdcard/ui2.xml >/dev/null 2>&1 || true
+adb exec-out cat /sdcard/ui2.xml > logs/ui-desktop.xml 2>/dev/null || true
 adb logcat -d > logs/logcat-desktop.txt || true
+adb logcat -b crash -d > logs/logcat-crash-desktop.txt || true
 grep -E "FATAL EXCEPTION|AndroidRuntime|VerifyError|NullPointerException|LoaderTask|Process: $PKG" logs/logcat-desktop.txt | head -40 | tee -a "$LOG" || true
 FAIL=0
 if [ -z "${PID2}" ]; then echo "FAIL: 进程未存活" | tee -a "$LOG"; FAIL=1; fi
@@ -73,5 +87,27 @@ if grep -q "FATAL EXCEPTION" logs/logcat.txt && grep -A2 "FATAL EXCEPTION" logs/
 fi
 SHOT=$(stat -c%s artifacts/emulator-screen.png 2>/dev/null || echo 0)
 if [ "$SHOT" -le 10240 ]; then echo "FAIL: 截图过小 $SHOT" | tee -a "$LOG"; FAIL=1; fi
+# slim45 假过三判据:
+# 1) 首段前台必须是本包 (slim45 首段前台是系统桌面 + 崩溃弹窗, 旧判据没查)
+case "$TOP1" in
+  *"$PKG"*) echo "首段 前台=本包 OK" | tee -a "$LOG" ;;
+  *) echo "FAIL: 首段前台不是本包: $TOP1" | tee -a "$LOG"; FAIL=1 ;;
+esac
+# 2) 截图时点崩溃/无响应弹窗文本 (uiautomator dump 与截图同刻)
+for UI in logs/ui-screen.xml logs/ui-desktop.xml; do
+  if [ -s "$UI" ] && grep -qiE "keeps stopping|has stopped|isn.t responding|已停止运行|屡次停止|无响应" "$UI"; then
+    echo "FAIL: $UI 检出崩溃/无响应弹窗" | tee -a "$LOG"
+    grep -oiE ".{0,40}(keeps stopping|has stopped|isn.t responding|已停止运行|屡次停止|无响应).{0,20}" "$UI" | head -3 | tee -a "$LOG" || true
+    FAIL=1
+  fi
+done
+# 3) crash 缓冲区本包 FATAL (主缓冲会被噪音轮转冲掉, crash 缓冲独立)
+for CF in logs/logcat-crash.txt logs/logcat-crash-desktop.txt; do
+  if [ -s "$CF" ] && grep -q "FATAL EXCEPTION" "$CF" && grep -A2 "FATAL EXCEPTION" "$CF" | grep -q "$PKG"; then
+    echo "FAIL: $CF 有本包 FATAL EXCEPTION" | tee -a "$LOG"
+    grep -A15 "FATAL EXCEPTION" "$CF" | head -20 | tee -a "$LOG" || true
+    FAIL=1
+  fi
+done
 if [ "$FAIL" -eq 0 ]; then echo "PASS: emulator 真启动硬判据全过" | tee -a "$LOG"; else echo "FAIL: emulator 真启动未过" | tee -a "$LOG"; fi
 exit "$FAIL"
