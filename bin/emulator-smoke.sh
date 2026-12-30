@@ -46,7 +46,7 @@ adb shell "chown \$(stat -c %u:%g /data/data/$PKG) /data/data/$PKG/shared_prefs/
 adb shell cmd role add-role-holder android.app.role.HOME "$PKG" 2>&1 | tee -a "$LOG" || true
 adb shell cmd package set-home-activity "$PKG/com.teslacoilsw.launcher.NovaLauncher" 2>&1 | tee -a "$LOG" || true
 adb logcat -c || true
-adb shell am start -a android.intent.action.MAIN -c android.intent.category.HOME -n "$PKG/com.teslacoilsw/launcher.NovaLauncher" 2>&1 | tee -a "$LOG"
+adb shell am start -a android.intent.action.MAIN -c android.intent.category.HOME -n "$PKG/com.teslacoilsw.launcher.NovaLauncher" 2>&1 | tee -a "$LOG"
 sleep 12
 PID3=$(adb shell pidof "$PKG" | tr -d '\r' || true)
 echo "pid after desktop relaunch: ${PID3:-none}" | tee -a "$LOG"
