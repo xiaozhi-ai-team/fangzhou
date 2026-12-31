@@ -74,6 +74,30 @@ grep -E "FATAL EXCEPTION|AndroidRuntime|VerifyError|NullPointerException|LoaderT
 # 设置七路由直拉 + 上滑抽屉 + 左滑负一屏 + 长按桌面, 每步截图/UI/崩溃三查。
 # 深点失败单独标 DEEP-FAIL 并计入总 FAIL, 堆栈打印供定位逐个修。
 DEEPFAIL=0
+# slim59 #27 误报教训: 本包无 FATAL、pid 全程存活, 10 项 DEEP-FAIL 全因
+# Pixel Launcher isn't responding 弹窗残留被检出。崩溃弹窗只认本包
+# (Hero/Nova/包名) 文本判 FAIL; 其他包 ANR 只记录 WARN 不判 FAIL。
+# 返回: 0=本包弹窗 1=无弹窗 2=其他包弹窗
+check_crash_dialog() {
+  local UI="$1" LABEL="$2" TEXTS HITS
+  [ -s "$UI" ] || return 1
+  TEXTS=$(grep -oE 'text="[^"]*"' "$UI" | sed 's/^text="//; s/"$//' || true)
+  [ -z "$TEXTS" ] && TEXTS=$(cat "$UI")
+  HITS=$(printf '%s\n' "$TEXTS" | grep -iE "keeps stopping|has stopped|isn.{0,8}t responding|已停止运行|屡次停止|无响应" || true)
+  [ -z "$HITS" ] && return 1
+  printf '%s\n' "$HITS" | head -3 | sed "s/^/弹窗文本[$LABEL]: /" | tee -a "$LOG"
+  if printf '%s\n' "$HITS" | grep -qiE "Hero|Nova|teslacoilsw"; then
+    return 0
+  fi
+  return 2
+}
+# 深点前清场: 本包已是 HOME, 强停系统桌面并 dismiss 残留弹窗,
+# 免得其他包 ANR 弹窗盖住深点界面/污染截图 (判据侧另有分类兜底)。
+for OTHER in com.google.android.apps.nexuslauncher com.android.launcher3; do
+  adb shell am force-stop "$OTHER" >/dev/null 2>&1 || true
+done
+adb shell input keyevent 4 || true; sleep 1
+echo "deep: 已强停系统桌面并 dismiss 残留弹窗" | tee -a "$LOG"
 WM=$(adb shell wm size 2>/dev/null | tr -d '\r' | grep -oE '[0-9]+x[0-9]+' | tail -1 || true)
 SW=${WM%x*}; SH=${WM#*x}
 [ -z "${SW:-}" ] && SW=1080; [ -z "${SH:-}" ] && SH=2400
@@ -90,8 +114,11 @@ deep_check() {
   adb logcat -b crash -d > "logs/logcat-crash-deep-${NAME}.txt" || true
   echo "deep[$NAME] pid=${DPID:-none} top=$DTOP shot=$(stat -c%s "artifacts/deep-${NAME}.png" 2>/dev/null || echo 0)" | tee -a "$LOG"
   if [ -z "${DPID}" ]; then echo "DEEP-FAIL[$NAME]: 进程死亡" | tee -a "$LOG"; DEEPFAIL=1; fi
-  if [ -s "logs/ui-deep-${NAME}.xml" ] && grep -qiE "keeps stopping|has stopped|isn.t responding|已停止运行|屡次停止|无响应" "logs/ui-deep-${NAME}.xml"; then
-    echo "DEEP-FAIL[$NAME]: 崩溃/无响应弹窗" | tee -a "$LOG"; DEEPFAIL=1
+  check_crash_dialog "logs/ui-deep-${NAME}.xml" "deep-${NAME}"; DRC=$?
+  if [ "$DRC" -eq 0 ]; then
+    echo "DEEP-FAIL[$NAME]: 本包崩溃/无响应弹窗" | tee -a "$LOG"; DEEPFAIL=1
+  elif [ "$DRC" -eq 2 ]; then
+    echo "WARN[$NAME]: 其他包崩溃/无响应弹窗残留, 不判 FAIL (见上弹窗文本)" | tee -a "$LOG"
   fi
   if [ -s "logs/logcat-crash-deep-${NAME}.txt" ] && grep -q "FATAL EXCEPTION" "logs/logcat-crash-deep-${NAME}.txt" && grep -A2 "FATAL EXCEPTION" "logs/logcat-crash-deep-${NAME}.txt" | grep -q "$PKG"; then
     echo "DEEP-FAIL[$NAME]: crash 缓冲本包 FATAL" | tee -a "$LOG"
@@ -153,10 +180,12 @@ case "$TOP1" in
 esac
 # 2) 截图时点崩溃/无响应弹窗文本 (uiautomator dump 与截图同刻)
 for UI in logs/ui-screen.xml logs/ui-desktop.xml; do
-  if [ -s "$UI" ] && grep -qiE "keeps stopping|has stopped|isn.t responding|已停止运行|屡次停止|无响应" "$UI"; then
-    echo "FAIL: $UI 检出崩溃/无响应弹窗" | tee -a "$LOG"
-    grep -oiE ".{0,40}(keeps stopping|has stopped|isn.t responding|已停止运行|屡次停止|无响应).{0,20}" "$UI" | head -3 | tee -a "$LOG" || true
+  check_crash_dialog "$UI" "$UI"; DRC=$?
+  if [ "$DRC" -eq 0 ]; then
+    echo "FAIL: $UI 检出本包崩溃/无响应弹窗" | tee -a "$LOG"
     FAIL=1
+  elif [ "$DRC" -eq 2 ]; then
+    echo "WARN: $UI 检出其他包崩溃/无响应弹窗残留, 不判 FAIL (见上弹窗文本)" | tee -a "$LOG"
   fi
 done
 # 3) crash 缓冲区本包 FATAL (主缓冲会被噪音轮转冲掉, crash 缓冲独立)
